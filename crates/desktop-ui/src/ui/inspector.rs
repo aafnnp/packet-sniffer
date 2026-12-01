@@ -205,7 +205,7 @@ fn detail_bar(ctx: Ctx) -> impl IntoElement {
             })
             .flex_1()
             .number_of_lines(1)
-            .ellipsize_mode(EllipsizeMode::Middle)
+            .text_overflow(EllipsizeMode::Middle)
             .font_family(crate::theme::MONO)
             .text_size(px(11.5))
             .text_color(move || {
@@ -668,7 +668,7 @@ fn kv(label: &'static str, value: impl Fn() -> String + 'static) -> impl IntoEle
             text(value)
                 .flex_1()
                 .number_of_lines(1)
-                .ellipsize_mode(EllipsizeMode::Tail)
+                .text_overflow(EllipsizeMode::Tail)
                 .font_family(crate::theme::MONO)
                 .text_size(px(11.0))
                 .text_color(colors::TEXT),

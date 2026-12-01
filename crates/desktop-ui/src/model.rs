@@ -1196,7 +1196,7 @@ impl Model {
             AppearanceSetting::Light => Appearance::Light,
             AppearanceSetting::Dark => Appearance::Dark,
         };
-        nsh_core::element::ambient::set_color_scheme(appearance);
+        nsh_core::element::set_color_scheme(appearance);
     }
 
     pub fn install_ca(&mut self) {

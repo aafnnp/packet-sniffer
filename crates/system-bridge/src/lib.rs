@@ -47,7 +47,9 @@ pub(crate) fn run(program: &str, args: &[&str]) -> Result<String> {
 
 /// 当前编译平台名称，用于 UI 提示。
 pub const fn platform_name() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_env = "ohos") {
+        "HarmonyOS"
+    } else if cfg!(target_os = "macos") {
         "macOS"
     } else if cfg!(target_os = "windows") {
         "Windows"

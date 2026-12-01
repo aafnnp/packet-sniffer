@@ -36,7 +36,7 @@ uuid.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 nsh-platform-linux.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

@@ -29,12 +29,12 @@ async-channel = "2.0"
 indexmap = { version = "2.0", features = ["serde"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 
-# NSH 原生 UI（Rust 组件，无 JS 运行时）
-nsh-core = "0.3.0"
-nsh-base = "0.3.0"
-nsh-platform-macos = { version = "0.3.0", default-features = false }
-nsh-platform-linux = { version = "0.3.0", default-features = false }
-nsh-platform-windows = { version = "0.3.0", default-features = false }
+# NSH 0.4 平台扩展接口（HarmonyOS 后端使用同一 revision）
+nsh-core = { git = "https://github.com/longbridge/nsh", rev = "c5214aaf4bbdf33bc1d59e9595e009b6aa54d702" }
+nsh-base = { git = "https://github.com/longbridge/nsh", rev = "c5214aaf4bbdf33bc1d59e9595e009b6aa54d702" }
+nsh-platform-macos = { git = "https://github.com/longbridge/nsh", rev = "c5214aaf4bbdf33bc1d59e9595e009b6aa54d702", default-features = false }
+nsh-platform-linux = { git = "https://github.com/longbridge/nsh", rev = "c5214aaf4bbdf33bc1d59e9595e009b6aa54d702", default-features = false }
+nsh-platform-windows = { git = "https://github.com/longbridge/nsh", rev = "c5214aaf4bbdf33bc1d59e9595e009b6aa54d702", default-features = false }
 
 # 网络与 TLS
 tokio = { version = "1.0", features = ["full"] }

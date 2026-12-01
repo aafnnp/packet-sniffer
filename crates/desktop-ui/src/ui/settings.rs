@@ -239,7 +239,7 @@ fn cert_section(ctx: Ctx) -> impl IntoElement {
                     })
                     .flex_1()
                     .number_of_lines(1)
-                    .ellipsize_mode(EllipsizeMode::Middle)
+                    .text_overflow(EllipsizeMode::Middle)
                     .font_family(crate::theme::MONO)
                     .text_size(px(10.5))
                     .text_color(colors::MUTED),
@@ -315,7 +315,7 @@ fn data_section(ctx: Ctx) -> impl IntoElement {
                     text(move || default_history_path().display().to_string())
                         .flex_1()
                         .number_of_lines(1)
-                        .ellipsize_mode(EllipsizeMode::Middle)
+                        .text_overflow(EllipsizeMode::Middle)
                         .font_family(crate::theme::MONO)
                         .text_size(px(10.5))
                         .text_color(colors::MUTED),

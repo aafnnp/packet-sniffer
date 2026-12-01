@@ -618,7 +618,7 @@ fn cell(
     cell.child(
         text(value)
             .number_of_lines(1)
-            .ellipsize_mode(EllipsizeMode::Tail)
+            .text_overflow(EllipsizeMode::Tail)
             .text_size(px(11.5))
             .font_family(crate::theme::MONO)
             .text_color(color),

@@ -3,7 +3,7 @@
 [![Build](https://github.com/aafnnp/packet-sniffer/actions/workflows/build.yml/badge.svg)](https://github.com/aafnnp/packet-sniffer/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-本地 HTTP / HTTPS 抓包与调试工具。抓包引擎是独立的 Rust 库，界面使用 [NSH](https://nsh.dev/zh-CN/docs/) 的 Rust 原生组件（macOS AppKit / Windows / Linux GTK4），**不包含 TSX、QuickJS 或 JS 运行时**。布局参考 [Proxyman](https://proxyman.com/)：左侧来源列表、中间请求表格、底部请求 / 响应并列检查器。
+本地 HTTP / HTTPS 抓包与调试工具。抓包引擎是独立的 Rust 库，界面使用 [NSH](https://nsh.dev/zh-CN/docs/) 的 Rust 原生组件（macOS AppKit / Windows / Linux GTK4；HarmonyOS 使用 ArkUI 后端），**不包含 TSX、QuickJS 或 JS 运行时**。布局参考 [Proxyman](https://proxyman.com/)：左侧来源列表、中间请求表格、底部请求 / 响应并列检查器。
 
 ```
 客户端 ──► packet-sniffer (127.0.0.1:8899)
@@ -35,7 +35,7 @@
 | 系统集成 | 接管 / 释放系统代理，安装 / 移除根证书，按平台条件编译 |
 | 双形态运行 | `packet-sniffer`（headless CLI）与 `packet-sniffer-ui`（NSH 原生图形界面）共用同一套状态机与事件桥 |
 | 应用更新 | 检查 GitHub Releases 的 `latest.json`，校验 SHA-256 后替换绿色版并重启；安装包版拉起 dmg / NSIS，包管理器安装则打开发布页 |
-| 跨平台 | macOS（Apple Silicon / Intel）、Windows x86_64、Linux x86_64 |
+| 跨平台 | macOS（Apple Silicon / Intel）、Windows x86_64、Linux x86_64；HarmonyOS / OpenHarmony（aarch64）构建验证中 |
 
 ## 二、Workspace 结构
 
@@ -50,6 +50,7 @@ Proxy/
 │   └── themes/default-dark.json
 ├── scripts/
 │   ├── make-icons.sh           # 由 SVG 重新生成各平台图标
+│   ├── harmonyos.sh             # HarmonyOS / OpenHarmony 构建、运行与测试入口
 │   ├── update-manifest.sh      # 生成 latest.json 自更新清单
 │   └── verify.sh               # 端到端自检脚本
 ├── crates/
@@ -99,7 +100,7 @@ Proxy/
 | 数据处理 | `serde` / `serde_json`、`flate2`（gzip / deflate）、`brotli` |
 | 存储与并发 | `rusqlite` 0.41（bundled）、`indexmap`、`async-channel` |
 | 日志与错误 | `tracing`、`tracing-subscriber`、`thiserror`、`anyhow`、`chrono`、`uuid` |
-| 原生界面 | `nsh-core` / `nsh-base` / `nsh-platform-macos` / `nsh-platform-linux` / `nsh-platform-windows` 0.3.0 |
+| 原生界面 | NSH 0.4：`nsh-core` / `nsh-base` / 桌面平台后端固定到支持平台扩展的 revision |
 | 应用更新 | `semver`、`sha2`、`ureq` 3（rustls）、`tar` + `flate2`、`zip` |
 
 ## 三、环境要求
@@ -281,8 +282,30 @@ packet-sniffer --help
 | macOS | `networksetup`（遍历网络服务） | `security import` + `add-trusted-cert`（系统钥匙串，需要授权） |
 | Windows | `reg` 写入 `HKCU\...\Internet Settings`（WinINET） | `certutil -addstore -user Root` / `-delstore` |
 | Linux | GNOME `gsettings`（`org.gnome.system.proxy`） | NSS 数据库 `certutil`（Firefox / Chromium 等） |
+| HarmonyOS / OpenHarmony | 暂不支持自动配置 | 暂不支持自动安装 |
 
-其他平台走 `unsupported` 实现并返回明确错误。
+HarmonyOS / OpenHarmony 使用独立的 [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos) ArkUI 后端；系统代理与根证书管理仍走 `unsupported` 实现并返回明确错误。桌面平台依赖与 HarmonyOS 构建统一固定到 NSH revision `c5214aaf4bbdf33bc1d59e9595e009b6aa54d702`，避免 Rust UI 组件 ABI 不一致。
+
+### HarmonyOS / OpenHarmony 构建与测试
+
+需要 Rust stable、OpenHarmony NDK（API 20+，通过 `OHOS_NDK_HOME` 指向 SDK 的 `openharmony` 目录），以及 DevEco Studio 的 `hvigorw`、`ohpm`、`hdc`。安装 NSH 主干 CLI 和参考项目提供的外部 target：
+
+```bash
+cargo install --git https://github.com/longbridge/nsh \
+  --rev c5214aaf4bbdf33bc1d59e9595e009b6aa54d702 --locked nsh-cli
+cargo install --git https://github.com/huacnlee/nsh-platform-harmonyos \
+  --rev 0a047f0c4009f991b288aeb01dba3f168954e51a --locked nsh-platform-harmonyos-cli
+```
+
+仓库提供 `scripts/harmonyos.sh` 统一入口：
+
+```bash
+cargo test --workspace --locked
+./scripts/harmonyos.sh build --runtime-os openharmony
+./scripts/harmonyos.sh run --runtime-os openharmony
+```
+
+`build` 会生成 DevEco Studio 工程和 HAP；若只需生成工程，追加 `--no-hap`。`run` 会将应用安装并启动在 `hdc` 可见的设备或模拟器上。将 `--runtime-os` 设为 `harmonyos` 可构建面向华为设备的 HarmonyOS 包。
 
 ## 十、开发与校验
 
@@ -293,7 +316,7 @@ cargo test --workspace --locked
 cargo build --release --workspace
 ```
 
-当前状态：`cargo test --workspace` 全部通过（共 95 个单元 / 集成测试，含 `proxy-engine/tests/proxy_e2e.rs`）；`cargo clippy` 仅剩 `ProxyContext::log` 未被使用的提示。
+当前状态：桌面稳定版本的 CI 会运行完整工作区检查；HarmonyOS 需要 DevEco / OpenHarmony NDK，详见上方构建指引。
 
 ## 十一、CI 与构建产物
 

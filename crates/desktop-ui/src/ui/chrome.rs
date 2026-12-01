@@ -227,7 +227,7 @@ pub fn notice_banner(ctx: Ctx) -> impl IntoElement {
                         text(move || ctx.read(|m| m.notice.clone().unwrap_or_default()))
                             .flex_1()
                             .number_of_lines(1)
-                            .ellipsize_mode(EllipsizeMode::Middle)
+                            .text_overflow(EllipsizeMode::Middle)
                             .text_size(px(11.5))
                             .text_color(colors::GREEN),
                     )
@@ -264,7 +264,7 @@ pub fn error_banner(ctx: Ctx) -> impl IntoElement {
                         text(move || ctx.read(|m| m.status.error.clone().unwrap_or_default()))
                             .flex_1()
                             .number_of_lines(1)
-                            .ellipsize_mode(EllipsizeMode::Tail)
+                            .text_overflow(EllipsizeMode::Tail)
                             .text_size(px(11.5))
                             .text_color(colors::RED),
                     )
@@ -523,7 +523,7 @@ fn nav_row(
             text(label)
                 .flex_1()
                 .number_of_lines(1)
-                .ellipsize_mode(EllipsizeMode::Middle)
+                .text_overflow(EllipsizeMode::Middle)
                 .text_size(px(12.0))
                 .text_color(move || {
                     if text_active() {
