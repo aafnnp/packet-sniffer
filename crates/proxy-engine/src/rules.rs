@@ -61,19 +61,10 @@ impl Rule {
         if !self.enabled {
             return false;
         }
-        if let Some(method) = &self.method {
-            if !method.is_empty() && !request.method.eq_ignore_ascii_case(method.trim()) {
-                return false;
-            }
-        }
-        if !self.url_contains.trim().is_empty()
-            && !request
-                .url
-                .to_lowercase()
-                .contains(&self.url_contains.trim().to_lowercase())
-        {
+        if !matches_parts(self.method.as_deref(), &self.url_contains, request) {
             return false;
         }
+        // 有意与断点过滤器不同：规则保持普通后缀，过滤器按标签边界（D17）。
         if !self.host_suffix.trim().is_empty()
             && !request
                 .host
@@ -163,6 +154,22 @@ impl RuleAction {
     }
 }
 
+/// 方法 / URL 子串匹配，规则与断点过滤器共用；空条件不限制。
+///
+/// Host 不在这里：规则用普通后缀，过滤器按标签边界，差异有意保留（D17）。
+pub fn matches_parts(method: Option<&str>, url_contains: &str, request: &CapturedRequest) -> bool {
+    if let Some(method) = method {
+        if !method.is_empty() && !request.method.eq_ignore_ascii_case(method.trim()) {
+            return false;
+        }
+    }
+    let url_contains = url_contains.trim().to_lowercase();
+    if !url_contains.is_empty() && !request.url.to_lowercase().contains(&url_contains) {
+        return false;
+    }
+    true
+}
+
 /// 所有匹配的规则（按配置顺序）。
 pub fn matching<'a>(rules: &'a [Rule], request: &CapturedRequest) -> Vec<&'a Rule> {
     rules.iter().filter(|rule| rule.matches(request)).collect()
@@ -177,11 +184,12 @@ pub fn terminal<'a>(matched: &[&'a Rule]) -> Option<&'a Rule> {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use common::types::Scheme;
+    use common::types::{Origin, Scheme};
 
     fn request(method: &str, url: &str, host: &str) -> CapturedRequest {
         CapturedRequest {
             id: uuid::Uuid::new_v4(),
+            origin: Origin::Live,
             scheme: Scheme::Https,
             method: method.into(),
             url: url.into(),

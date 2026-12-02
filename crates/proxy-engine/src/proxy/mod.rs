@@ -2,6 +2,7 @@
 
 pub mod connect;
 pub mod http;
+pub mod intercept;
 pub mod pool;
 pub mod tcp;
 pub mod upstream;

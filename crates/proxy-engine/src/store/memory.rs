@@ -106,13 +106,14 @@ impl MemoryStore {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use common::types::{CapturedRequest, Scheme};
+    use common::types::{CapturedRequest, Origin, Scheme};
     use uuid::Uuid;
 
     fn exchange(method: &str) -> CapturedExchange {
         CapturedExchange {
             request: CapturedRequest {
                 id: Uuid::new_v4(),
+                origin: Origin::Live,
                 scheme: Scheme::Http,
                 method: method.into(),
                 url: format!("http://example.com/{method}"),

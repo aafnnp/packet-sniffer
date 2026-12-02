@@ -13,15 +13,19 @@ pub mod store;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bytes::Bytes;
-use common::types::{EngineEvent, LogLevel};
+use common::types::{
+    CapturedRequest, EngineEvent, InterceptDecision, LogLevel, RequestEdit, RequestId,
+};
 use http_body_util::combinators::BoxBody;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 pub use config::EngineConfig;
+pub use proxy::intercept::{InterceptFilter, PendingSnapshot, DEFAULT_TIMEOUT};
 pub use store::MemoryStore;
 
 /// 事件广播缓冲：UI 消费不及时时只影响积压事件，不阻塞网络线程。
@@ -50,6 +54,8 @@ pub enum EngineError {
     HttpBuild(#[from] http::Error),
     #[error("公共层错误：{0}")]
     Common(#[from] common::CommonError),
+    #[error("请求体不完整（{0}），需要显式允许后才能发送")]
+    IncompleteBody(&'static str),
     #[error("{0}")]
     Other(String),
 }
@@ -65,6 +71,8 @@ pub(crate) struct ProxyContext {
     pub tls_client: Arc<rustls::ClientConfig>,
     /// 上游 HTTP/2 连接池，按目标复用连接。
     pub pool: proxy::pool::UpstreamPool,
+    /// 断点控制：开关、过滤器、暂停槽位与决定通道。
+    pub intercept: Arc<proxy::intercept::InterceptControl>,
     /// 实际绑定的地址（`--port 0` 时由系统分配），用于识别「请求打到代理自己」。
     bound_addr: OnceLock<SocketAddr>,
 }
@@ -129,6 +137,9 @@ impl ProxyEngine {
                 ca,
                 tls_client,
                 pool,
+                intercept: Arc::new(proxy::intercept::InterceptControl::new(
+                    proxy::intercept::MAX_PENDING,
+                )),
                 bound_addr: OnceLock::new(),
             }),
             shutdown: CancellationToken::new(),
@@ -159,6 +170,50 @@ impl ProxyEngine {
 
     pub fn shutdown(&self) {
         self.shutdown.cancel();
+    }
+
+    /// 重放一条历史请求，走与 live 相同的上游发送路径，不经过规则引擎。
+    ///
+    /// 响应体读完后返回记录 id；截断或未录完的 body 默认拒绝（`IncompleteBody`）。
+    pub async fn replay(&self, edit: RequestEdit) -> Result<RequestId> {
+        proxy::upstream::replay(&self.ctx, edit).await
+    }
+
+    /// 设置断点开关、过滤器与等待决定的时限。
+    ///
+    /// 关闭时先把所有暂停中的请求按原样放行，再写入新的开关状态；返回放行的条数。
+    pub fn set_intercept(
+        &self,
+        enabled: bool,
+        filters: Vec<InterceptFilter>,
+        timeout: Duration,
+    ) -> usize {
+        let released = if enabled {
+            0
+        } else {
+            let ids = self.ctx.intercept.disable_and_drain();
+            for id in &ids {
+                self.ctx.emit(EngineEvent::InterceptResolved { id: *id });
+            }
+            ids.len()
+        };
+        self.ctx.intercept.set(enabled, filters, timeout);
+        released
+    }
+
+    /// 提交一条暂停请求的决定；`false` 表示它已不在 pending（超时、放行或重复提交）。
+    pub fn resolve_intercept(&self, id: RequestId, decision: InterceptDecision) -> bool {
+        self.ctx.intercept.resolve(id, decision)
+    }
+
+    /// 轻量轮询：只返回 id、摘要与剩余时间。
+    pub fn pending_intercepts(&self) -> Vec<PendingSnapshot> {
+        self.ctx.intercept.snapshots()
+    }
+
+    /// 首次看到某个暂停 id 时取完整请求（只克隆 `Arc`）。
+    pub fn pending_request(&self, id: RequestId) -> Option<Arc<CapturedRequest>> {
+        self.ctx.intercept.request(id)
     }
 
     /// 绑定端口并开始服务，直到收到停止信号。

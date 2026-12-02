@@ -189,6 +189,41 @@ impl<B> Drop for RecordingBody<B> {
     }
 }
 
+/// 预读前缀 + 剩余流的链接体：断点预读被中断时按原请求转发，已读字节只出现一次。
+///
+/// 前缀由调用方直接喂给录制器，剩余流由外层的 `RecordingBody` 录制。
+pub struct PrefixedBody {
+    prefix: Option<Bytes>,
+    rest: crate::ProxyBody,
+}
+
+impl PrefixedBody {
+    pub fn new(prefix: Bytes, rest: crate::ProxyBody) -> Self {
+        Self {
+            prefix: Some(prefix),
+            rest,
+        }
+    }
+}
+
+impl Body for PrefixedBody {
+    type Data = Bytes;
+    type Error = crate::BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(prefix) = this.prefix.take() {
+            if !prefix.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(prefix))));
+            }
+        }
+        Pin::new(&mut this.rest).poll_frame(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
