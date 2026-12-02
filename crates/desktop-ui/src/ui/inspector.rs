@@ -12,7 +12,7 @@ use crate::format;
 use crate::model::{RequestTab, ResponseTab};
 use crate::theme::{colors, highlight_color, radius, size};
 use crate::ui::icons::{IconName, icon, icon_reactive};
-use crate::ui::widgets::{Ctx, icon_button, tab_button};
+use crate::ui::widgets::{Ctx, icon_button, subtle_button, tab_button};
 use nsh_base::editor::editor;
 
 pub fn inspector(ctx: Ctx) -> impl IntoElement {
@@ -216,6 +216,9 @@ fn detail_bar(ctx: Ctx) -> impl IntoElement {
                 }
             }),
         )
+        .child(subtle_button("编辑并重发", move || {
+            ctx.act(|model| model.edit_selected());
+        }))
         .child(icon_button(IconName::Copy, "复制 URL", colors::MUTED, copy))
         .child(
             view()

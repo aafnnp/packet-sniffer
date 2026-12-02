@@ -3,8 +3,9 @@
 use common::types::{Header, Scheme};
 use common::utils::split_authority;
 use common::CommonError;
-use http::header::{HeaderMap, HeaderValue};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{StatusCode, Uri, Version};
+use tracing::warn;
 
 /// 请求的实际转发目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,11 +96,37 @@ pub fn resolve_target(
     })
 }
 
+/// 校验编辑后的 URL 并返回转发目标；界面门禁与引擎共用，避免两套规则。
+pub fn resolve_edited_url(url: &str) -> Result<RequestTarget, String> {
+    let uri: Uri = url
+        .parse()
+        .map_err(|err| format!("无效的 URL {url}：{err}"))?;
+    resolve_target(&uri, &HeaderMap::new(), Scheme::Http, None)
+        .map_err(|err| format!("无效的 URL {url}：{err}"))
+}
+
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_string())
+}
+
+/// 共享类型的首部列表 → `http::HeaderMap`；重复 key 保序，非法行跳过。
+pub fn headers_to_map(headers: &[Header]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for header in headers {
+        match (
+            HeaderName::from_bytes(header.name.trim().as_bytes()),
+            HeaderValue::from_str(&header.value),
+        ) {
+            (Ok(name), Ok(value)) => {
+                map.append(name, value);
+            }
+            _ => warn!(name = %header.name, "忽略了无效的首部"),
+        }
+    }
+    map
 }
 
 /// `http::HeaderMap` → 共享类型的保序首部列表。
@@ -188,6 +215,17 @@ mod tests {
     }
 
     #[test]
+    fn edited_url_uses_the_same_gate_as_the_engine() {
+        assert_eq!(
+            resolve_edited_url("https://example.com/a").unwrap().url,
+            "https://example.com/a"
+        );
+        assert!(resolve_edited_url("https://example.com/a b").is_err());
+        assert!(resolve_edited_url("not a url").is_err());
+        assert!(resolve_edited_url("").is_err());
+    }
+
+    #[test]
     fn resolves_origin_form_with_host_header() {
         let uri: Uri = "/login".parse().unwrap();
         let mut headers = HeaderMap::new();
@@ -259,6 +297,14 @@ mod tests {
         headers.insert("x-a", HeaderValue::from_static("b"));
         let converted = header_map_to_headers(&headers);
         assert_eq!(converted, vec![Header::new("x-a", "b")]);
+    }
+
+    #[test]
+    fn converts_shared_headers_preserving_duplicates() {
+        let headers = vec![Header::new("x-a", "1"), Header::new("x-a", "2")];
+        let map = headers_to_map(&headers);
+        assert_eq!(map.get_all("x-a").iter().count(), 2);
+        assert!(headers_to_map(&[Header::new("bad name", "v")]).is_empty());
     }
 
     #[test]

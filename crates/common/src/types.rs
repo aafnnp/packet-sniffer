@@ -63,11 +63,42 @@ impl fmt::Display for Header {
     }
 }
 
+/// 记录来源：实时抓包、用户重放，或断点改包后放行。
+///
+/// 只影响展示与持久化，不改变转发语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    #[default]
+    Live,
+    Replay,
+    Intercept,
+}
+
+impl Origin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Origin::Live => "live",
+            Origin::Replay => "replay",
+            Origin::Intercept => "intercept",
+        }
+    }
+}
+
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// 抓取到的请求。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapturedRequest {
     pub id: RequestId,
     pub scheme: Scheme,
+    /// 旧历史 JSON 没有该字段，按 `Live` 反序列化。
+    #[serde(default)]
+    pub origin: Origin,
     pub method: String,
     /// 完整 URL（已补全 scheme 与端口）。
     pub url: String,
@@ -102,6 +133,7 @@ impl CapturedRequest {
     pub fn summary(&self) -> RequestSummary {
         RequestSummary {
             id: self.id,
+            origin: self.origin,
             scheme: self.scheme,
             method: self.method.clone(),
             host: self.host.clone(),
@@ -192,6 +224,9 @@ impl CapturedExchange {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestSummary {
     pub id: RequestId,
+    /// 旧摘要 JSON 没有该字段，按 `Live` 反序列化。
+    #[serde(default)]
+    pub origin: Origin,
     pub scheme: Scheme,
     pub method: String,
     pub host: String,
@@ -204,6 +239,79 @@ pub struct RequestSummary {
     pub started_at: DateTime<Utc>,
     pub completed: bool,
     pub error: Option<String>,
+}
+
+/// 可编辑的请求模型：重放从历史生成，断点从拦截到的请求生成。
+///
+/// 只带 URL，不带 scheme / host / port：目标由 `url` 唯一决定，避免改 URL 后连接还指向旧 host。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestEdit {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+    pub body_state: BodyState,
+    /// 显式允许发送不完整的 body（默认 false）。
+    #[serde(default)]
+    pub allow_incomplete: bool,
+}
+
+/// 抓取到的 body 完整程度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyState {
+    Complete,
+    /// 超过 `max_body_bytes`，body 只是前缀。
+    Truncated,
+    /// 未录完，或被 Block / Mock 短路清空。
+    Missing,
+}
+
+/// 断点暂停后由 UI 交回来的决定。
+#[derive(Debug, Clone)]
+pub enum InterceptDecision {
+    /// 发送编辑后的请求（不重跑规则）。
+    Continue(RequestEdit),
+    /// 不连上游，直接返回指定响应。
+    Respond {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    /// 不连上游，返回 502。
+    Abort,
+}
+
+impl RequestEdit {
+    /// 从历史记录预填；`BodyState` 映射只写在这一处。
+    pub fn from_request(request: &CapturedRequest) -> Self {
+        let body_state = if !request.body_complete {
+            BodyState::Missing
+        } else if request.body_truncated {
+            BodyState::Truncated
+        } else {
+            BodyState::Complete
+        };
+        Self {
+            method: request.method.clone(),
+            url: request.url.clone(),
+            // 这三个首部由引擎按最终 URL 与 body 重新生成，编辑器只读派生行展示。
+            headers: request
+                .headers
+                .iter()
+                .filter(|header| {
+                    let name = header.name.trim();
+                    !["host", "content-length", "transfer-encoding"]
+                        .iter()
+                        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+                })
+                .cloned()
+                .collect(),
+            body: request.body.clone(),
+            body_state,
+            allow_incomplete: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +337,13 @@ pub enum EngineEvent {
     RequestStarted { request: CapturedRequest },
     /// 请求完成（可能带错误），包含更新后的完整交换记录。
     RequestCompleted { exchange: CapturedExchange },
+    /// 断点命中，请求已暂停等待决定；只带摘要，完整请求按 id 取。
+    InterceptPaused {
+        id: RequestId,
+        summary: RequestSummary,
+    },
+    /// 断点暂停结束：已提交决定、超时或关闭开关放行。
+    InterceptResolved { id: RequestId },
     /// 引擎级日志 / 错误。
     Log { level: LogLevel, message: String },
 }
@@ -240,6 +355,7 @@ mod tests {
     fn sample_request() -> CapturedRequest {
         CapturedRequest {
             id: Uuid::new_v4(),
+            origin: Origin::Live,
             scheme: Scheme::Https,
             method: "GET".into(),
             url: "https://example.com/a?b=1".into(),
@@ -264,6 +380,19 @@ mod tests {
     }
 
     #[test]
+    fn edit_drops_framing_headers() {
+        let mut req = sample_request();
+        req.headers = vec![
+            Header::new("Host", "example.com"),
+            Header::new("Content-Length", "12"),
+            Header::new("transfer-encoding", "chunked"),
+            Header::new("accept", "*/*"),
+        ];
+        let edit = RequestEdit::from_request(&req);
+        assert_eq!(edit.headers, vec![Header::new("accept", "*/*")]);
+    }
+
+    #[test]
     fn summary_reflects_completion_state() {
         let exchange = CapturedExchange {
             request: sample_request(),
@@ -276,6 +405,49 @@ mod tests {
         assert!(!summary.completed);
         assert_eq!(summary.status, None);
         assert_eq!(summary.duration_ms, 12);
+    }
+
+    #[test]
+    fn edit_body_state_follows_capture_completeness() {
+        let mut req = sample_request();
+        assert_eq!(
+            RequestEdit::from_request(&req).body_state,
+            BodyState::Complete
+        );
+
+        req.body_truncated = true;
+        assert_eq!(
+            RequestEdit::from_request(&req).body_state,
+            BodyState::Truncated
+        );
+
+        req.body_complete = false;
+        assert_eq!(
+            RequestEdit::from_request(&req).body_state,
+            BodyState::Missing,
+            "未录完优先于超限"
+        );
+    }
+
+    #[test]
+    fn old_json_without_origin_deserializes_as_live() {
+        let json = serde_json::json!({
+            "id": Uuid::nil(),
+            "scheme": "https",
+            "method": "GET",
+            "url": "https://example.com/",
+            "host": "example.com",
+            "port": 443,
+            "path": "/",
+            "version": "HTTP/1.1",
+            "headers": [],
+            "body": [],
+            "body_truncated": false,
+            "body_complete": true,
+            "started_at": "2026-01-01T00:00:00Z"
+        });
+        let request: CapturedRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(request.origin, Origin::Live);
     }
 
     #[test]

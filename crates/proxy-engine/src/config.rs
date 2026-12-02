@@ -30,6 +30,9 @@ pub struct EngineConfig {
     pub connect_timeout: Duration,
     /// 等待响应体读完的最长时间，超时按已抓取部分入库。
     pub body_idle_timeout: Duration,
+    /// 断点预读请求体的时限，超时后按原请求直接转发。
+    #[serde(default = "default_pre_read_timeout")]
+    pub pre_read_timeout: Duration,
     /// 额外的上游信任根证书（PEM）。用于上游已被企业代理二次拦截的场景，
     /// 未配置时只信任系统内置的 Mozilla 根证书集合。
     pub upstream_extra_root: Option<PathBuf>,
@@ -42,6 +45,10 @@ pub struct EngineConfig {
     /// 请求 / 响应规则，按顺序匹配。
     #[serde(default)]
     pub rules: Vec<Rule>,
+}
+
+fn default_pre_read_timeout() -> Duration {
+    Duration::from_secs(10)
 }
 
 fn default_pool_idle() -> Duration {
@@ -63,6 +70,7 @@ impl Default for EngineConfig {
             store_capacity: 2_000,
             connect_timeout: Duration::from_secs(10),
             body_idle_timeout: Duration::from_secs(120),
+            pre_read_timeout: default_pre_read_timeout(),
             upstream_extra_root: None,
             upstream_pool_idle: default_pool_idle(),
             upstream_pool_max_per_host: default_pool_max_per_host(),
@@ -93,6 +101,11 @@ impl EngineConfig {
 
     pub fn with_capture(mut self, capture_enabled: bool) -> Self {
         self.capture_enabled = capture_enabled;
+        self
+    }
+
+    pub fn with_pre_read_timeout(mut self, pre_read_timeout: Duration) -> Self {
+        self.pre_read_timeout = pre_read_timeout;
         self
     }
 

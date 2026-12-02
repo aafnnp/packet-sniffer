@@ -133,6 +133,8 @@ impl App {
                 }
                 self.log(level, message);
             }
+            // 暂停态由 UI 轮询 pending_intercepts 呈现，这里不重复处理。
+            EngineEvent::InterceptPaused { .. } | EngineEvent::InterceptResolved { .. } => {}
         }
     }
 
@@ -167,12 +169,13 @@ impl App {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use common::types::{CapturedRequest, Scheme};
+    use common::types::{CapturedRequest, Origin, Scheme};
     use uuid::Uuid;
 
     fn request() -> CapturedRequest {
         CapturedRequest {
             id: Uuid::new_v4(),
+            origin: Origin::Live,
             scheme: Scheme::Https,
             method: "GET".into(),
             url: "https://example.com/".into(),

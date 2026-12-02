@@ -148,12 +148,13 @@ impl RequestList {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use common::types::RequestSummary;
+    use common::types::{Origin, RequestSummary};
     use uuid::Uuid;
 
     fn summary(method: &str, url: &str, status: Option<u16>) -> RequestSummary {
         RequestSummary {
             id: Uuid::new_v4(),
+            origin: Origin::Live,
             scheme: if url.starts_with("https") {
                 Scheme::Https
             } else {

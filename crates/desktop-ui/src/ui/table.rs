@@ -531,6 +531,12 @@ fn row_menu(ctx: Ctx, at: Position, trigger: impl IntoElement) -> impl IntoEleme
                 set_clipboard(raw);
             }
         }))
+        .child(menu_entry("编辑并重发", move || {
+            let id = ctx.read(|m| m.rows.get(at.index()).map(|row| row.summary.id));
+            if let Some(id) = id {
+                ctx.act(move |m| m.edit_request(id));
+            }
+        }))
         .child(menu_separator().h(px(1.0)).my(px(4.0)).bg(colors::BORDER))
         .child(menu_entry("固定 / 取消固定", move || {
             let id = ctx.read(|m| m.rows.get(at.index()).map(|row| row.summary.id));

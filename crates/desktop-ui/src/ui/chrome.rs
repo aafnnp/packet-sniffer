@@ -12,7 +12,7 @@ use nsh_core::{
 use crate::model::{Facet, KindFilter, Section, View};
 use crate::theme::{colors, radius, size};
 use crate::ui::icons::{IconName, icon, icon_reactive};
-use crate::ui::widgets::{Ctx, icon_button, section_title};
+use crate::ui::widgets::{Ctx, icon_button, section_title, subtle_button, toggle};
 use nsh_base::{menu, menu_item};
 
 pub fn toolbar(ctx: Ctx) -> impl IntoElement {
@@ -23,6 +23,8 @@ pub fn toolbar(ctx: Ctx) -> impl IntoElement {
     let ctx_trash = ctx;
     let ctx_sort = ctx;
     let ctx_export = ctx;
+    let ctx_intercept = ctx;
+    let ctx_intercept_dot = ctx;
     view()
         .h(px(size::TOOLBAR_HEIGHT))
         .w_full()
@@ -81,6 +83,29 @@ pub fn toolbar(ctx: Ctx) -> impl IntoElement {
             colors::MUTED,
             move || ctx_trash.act(|m| m.clear()),
         ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(toggle(
+                    move || ctx_intercept.read(|m| m.settings.intercept_enabled),
+                    move || ctx_intercept.act(|m| m.toggle_intercept()),
+                ))
+                .child(text("断点").text_size(px(11.5)).text_color(colors::MUTED))
+                .child(view().size(px(6.0)).rounded(px(3.0)).bg(move || {
+                    if ctx_intercept_dot.read(|m| m.settings.intercept_enabled) {
+                        colors::GREEN
+                    } else {
+                        colors::FAINT
+                    }
+                }))
+                .child(
+                    text("过滤器在设置页")
+                        .text_size(px(10.5))
+                        .text_color(colors::FAINT),
+                ),
+        )
         .child(view().flex_1())
         .child(status_pill(ctx))
         .child(view().flex_1())
@@ -237,6 +262,46 @@ pub fn notice_banner(ctx: Ctx) -> impl IntoElement {
                         colors::GREEN,
                         move || ctx.act(|m| m.clear_notice()),
                     ))
+                    .into_element()
+            },
+        )
+        .otherwise(view),
+    )
+}
+
+/// 暂停条：只在非编辑页出现。打开编辑页前手动点「查看」，不自动跳转、不抢焦点。
+pub fn pause_bar(ctx: Ctx) -> impl IntoElement {
+    let open = { move || ctx.act(|m| m.view_pending()) };
+    view().child(
+        when(
+            move || ctx.read(|m| m.view != View::Editor && m.pending_count() > 0),
+            move || {
+                view()
+                    .h(px(34.0))
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .bg(colors::ORANGE.opacity(0.12))
+                    .border_b_1()
+                    .border_b_color(colors::ORANGE.opacity(0.35))
+                    .child(icon(IconName::Clock, 14.0, colors::ORANGE))
+                    .child(
+                        text(move || {
+                            ctx.read(|m| {
+                                let seconds = m.pending_seconds().unwrap_or_default();
+                                format!(
+                                    "{} 个请求暂停中 · 最近一条剩 {seconds}s",
+                                    m.pending_count()
+                                )
+                            })
+                        })
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .text_color(colors::ORANGE),
+                    )
+                    .child(subtle_button("查看", open))
                     .into_element()
             },
         )

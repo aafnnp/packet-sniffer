@@ -31,6 +31,8 @@
 | 响应体解压 | 自动解开 `gzip` / `deflate` / `br`，并按解码后的内容展示 |
 | 自定义上游信任根 | 上游已被企业代理二次拦截时，可追加 PEM 根证书，无需关闭证书校验 |
 | 规则引擎 | 按方法 / URL 子串 / 域名后缀匹配，执行阻断、模拟响应、请求或响应首部增改 |
+| 请求重放 | 从历史记录打开编辑器，改方法 / URL / 首部 / body 后重发；结果作为 `origin=Replay` 的新记录，截断的 body 默认拒绝 |
+| 断点改包 | 按方法 / URL 子串 / host 后缀暂停请求，可改包放行、直接返回自定义响应或中止；默认 30s 超时后原样转发 |
 | 请求记录 | 内存环形存储；图形界面另行写入 SQLite（WAL）持久化历史、高亮与备注，重启后恢复 |
 | 系统集成 | 接管 / 释放系统代理，安装 / 移除根证书，按平台条件编译 |
 | 双形态运行 | `packet-sniffer`（headless CLI）与 `packet-sniffer-ui`（NSH 原生图形界面）共用同一套状态机与事件桥 |
@@ -48,6 +50,7 @@ Proxy/
 │   ├── cert/README.md          # 可选的固定根证书说明（默认在运行时生成）
 │   ├── icons/                  # 应用图标：SVG 母版 + PNG / ICO / ICNS
 │   └── themes/default-dark.json
+├── docs/designs/replay-and-intercept.md  # 重放与断点的设计、评审与决策记录
 ├── scripts/
 │   ├── make-icons.sh           # 由 SVG 重新生成各平台图标
 │   ├── update-manifest.sh      # 生成 latest.json 自更新清单
@@ -59,7 +62,7 @@ Proxy/
 │   │   ├── src/config.rs       # EngineConfig 与默认值
 │   │   ├── src/rules.rs        # 规则匹配与动作
 │   │   ├── src/protocol/       # http1 解析、body 录制包装、响应体解压
-│   │   ├── src/proxy/          # tcp 监听、http 转发、CONNECT 隧道、上游连接
+│   │   ├── src/proxy/          # tcp 监听、http 转发、CONNECT 隧道、上游连接、重放与断点
 │   │   ├── src/mitm/           # 根 CA 管理（ca.rs）与 TLS 握手（tls.rs）
 │   │   ├── src/store/          # 内存存储 MemoryStore
 │   │   └── tests/proxy_e2e.rs  # 端到端集成测试
@@ -80,7 +83,7 @@ Proxy/
 │       ├── src/lib.rs          # 根组件、120ms 轮询与快捷键
 │       ├── src/model.rs        # 引擎生命周期、筛选、排序、选中与详情
 │       ├── src/{format,theme}.rs
-│       └── src/ui/             # chrome / table / inspector / settings / rules / widgets / icons
+│       └── src/ui/             # chrome / table / inspector / editor / settings / rules / widgets / icons
 ```
 
 ### 设计要点
@@ -214,7 +217,13 @@ packet-sniffer --help
   "ca_dir": "/Users/<name>/.packet-sniffer/certs",
   "system_proxy": false,
   "theme": "system",
-  "rules": []
+  "rules": [],
+  "intercept_enabled": false,
+  "intercept_filter": {
+    "method": null,
+    "url_contains": "",
+    "host_suffix": ""
+  }
 }
 ```
 
@@ -224,12 +233,14 @@ packet-sniffer --help
 | `capture_enabled` | 是否解密 HTTPS；关闭后 CONNECT 仅透明转发 |
 | `max_body_bytes` | 单个请求 / 响应 body 的抓取上限，超出部分标记 `body_truncated`，转发不受影响 |
 | `store_capacity` | 内存中保留的最近请求条数，同时作为历史库裁剪上限 |
-| `ca_dir` | 根证书与私钥目录，文件为 `root-ca.pem` / `root-ca.key` |
+| `ca_dir` | 根证书与私钥目录，文件为 `root-ca.pem` / `root-ca.key`；说明见 [assets/cert/README.md](assets/cert/README.md) |
 | `system_proxy` | 引擎启动后是否自动接管系统代理（默认关闭） |
 | `theme` | `system` / `light` / `dark` |
 | `rules` | 规则列表，见下节 |
+| `intercept_enabled` | 断点总开关，默认关闭；工具栏开关会写回这里 |
+| `intercept_filter` | 断点过滤器：`method` / `url_contains` / `host_suffix` 同时满足才暂停，留空表示不限制 |
 
-引擎层固定默认值（`EngineConfig`）：根证书 CN 为 `Packet Sniffer Local CA`，连接上游超时 10s，等待响应体读完最长 120s。
+引擎层固定默认值（`EngineConfig`）：根证书 CN 为 `Packet Sniffer Local CA`，连接上游超时 10s，等待响应体读完最长 120s，断点预读请求体超时 10s。
 
 ### 运行时文件
 
@@ -261,13 +272,15 @@ packet-sniffer --help
 
 ## 八、图形界面
 
-- **工具栏**：启动 / 停止代理、筛选聚焦、清空、代理状态胶囊、切换排序、导出请求 JSON、⋯ 菜单（设置、规则引擎）。
+- **工具栏**：启动 / 停止代理、筛选聚焦、清空、断点开关（含状态点）、代理状态胶囊、切换排序、导出请求 JSON、⋯ 菜单（设置、规则引擎）。
 - **侧边栏**：收藏（固定请求、错误请求）、全部请求、工具（规则引擎）、按客户端（User-Agent）分组、按域名分组；底部筛选框支持 URL / 域名 / 方法。
 - **请求表格**：虚拟滚动；展示序号、URL、客户端、方法、状态、时间、耗时、请求 / 响应大小、HTTPS 与固定标记；支持全部 / HTTP / HTTPS / JSON / 错误类型筛选与按列排序。
-- **右键菜单**：复制 URL、复制为 cURL、复制请求 / 响应原文、固定、高亮颜色、导出筛选结果、删除单条（清空全部在工具栏）。
+- **右键菜单**：复制 URL、复制为 cURL、复制请求 / 响应原文、编辑并重发、固定、高亮颜色、导出筛选结果、删除单条（清空全部在工具栏）。
+- **请求编辑器**：改方法 / URL / 首部 / body 后发送；`Host`、`content-length`、`transfer-encoding` 由 URL 与 body 自动生成，查询参数只读；草稿按来源保留（最多 32 份）。
+- **断点暂停条**：顶部显示排队中的请求、倒计时与队列切换，可改包放行、返回自定义响应或中止；工具栏开关与设置页过滤器即改即生效。
 - **检查器**：请求与响应并列。请求有概要、首部、查询参数、正文、原始 HTTP；响应有概要、首部、正文、原始、JSON 美化。JSON 正文用只读编辑器展示：自动格式化、语法高亮、行号与折叠；其余正文带行号，二进制以十六进制展示。顶部可选择高亮色并填写备注。
 - **规则页**：新增 / 编辑 / 删除规则，应用后自动重启引擎。
-- **设置页**：监听端口、正文上限、HTTPS 解密、系统代理接管、外观、根证书状态 / 安装与导出、历史库路径 / 条数与清空。
+- **设置页**：监听端口、正文上限、HTTPS 解密、系统代理接管、断点过滤器（方法 / URL 子串 / 域名后缀）、外观、根证书状态 / 安装与导出、历史库路径 / 条数与清空。
 - **快捷键**：`⌘F` 聚焦筛选框，`⌘K` 清空请求，`⌘,` 打开设置。
 
 导出的请求列表写到 `~/Downloads/packet-sniffer-requests-<时间戳>.json`，包含当前筛选与排序结果。
@@ -293,7 +306,9 @@ cargo test --workspace --locked
 cargo build --release --workspace
 ```
 
-当前状态：`cargo test --workspace` 全部通过（共 95 个单元 / 集成测试，含 `proxy-engine/tests/proxy_e2e.rs`）；`cargo clippy` 仅剩 `ProxyContext::log` 未被使用的提示。
+当前状态：`cargo test --workspace` 全部通过（共 167 个单元 / 集成测试，含 `proxy-engine/tests/proxy_e2e.rs`）；`cargo clippy --workspace --all-targets` 无警告。
+
+重放与断点的设计、评审与决策记录见 [docs/designs/replay-and-intercept.md](docs/designs/replay-and-intercept.md)，后续事项见 [TODOS.md](TODOS.md)。
 
 ## 十一、CI 与构建产物
 
@@ -401,7 +416,7 @@ pwsh packaging/windows/make-manifests.ps1 -Version 1.2.3 -DistDir dist
 - WebSocket（依赖 HTTP Upgrade 抓帧）尚未支持；gRPC 走端到端 HTTP/2 已可抓包。请求方向的 trailers 暂不采集。
 - 响应记录在客户端消费完 body（或达到 120s 空闲超时）后入库，因此列表会先出现「进行中」条目。
 - 根证书需系统信任；`install-ca` 封装了平台命令，但系统授权对话框仍需用户确认。
-- 规则引擎支持阻断、模拟响应与首部改写；断点、请求改写与重发未实现。
+- 断点只拦截 `content-length` 已知且不超过正文上限的请求；h2 无 `content-length` 与 `chunked` 上传暂不暂停（见 [TODOS.md](TODOS.md)）。
 - 历史记录、高亮与备注已持久化；多选与「按规则自动高亮」未实现。
 - Linux 的系统代理仅覆盖 GNOME `gsettings`，根证书通过 NSS 数据库安装。
 - 未提供 Alpine `apk`（需 musl 构建环境）与 Flatpak / Snap（沙箱会限制系统代理接管与根证书安装）。

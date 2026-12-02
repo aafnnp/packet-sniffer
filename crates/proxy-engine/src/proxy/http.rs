@@ -4,21 +4,25 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use chrono::Utc;
-use common::types::{CapturedExchange, CapturedRequest, CapturedResponse, EngineEvent, Scheme};
-use http::header::{HeaderName, HeaderValue};
+use common::types::{
+    BodyState, CapturedExchange, CapturedRequest, CapturedResponse, EngineEvent, InterceptDecision,
+    LogLevel, Origin, RequestEdit, Scheme,
+};
+use http::header::{HeaderName, HeaderValue, CONTENT_LENGTH, TRANSFER_ENCODING};
 use http::{Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use tokio::sync::oneshot;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::protocol::body::{BodyRecorder, RecordingBody};
+use crate::protocol::body::{BodyRecorder, PrefixedBody, RecordingBody};
 use crate::protocol::http1::{self, RequestTarget};
-use crate::proxy::{pool, upstream};
+use crate::proxy::upstream;
 use crate::rules::{self, RuleAction};
-use crate::{BoxError, ProxyBody, ProxyContext, Result};
+use crate::{BoxError, EngineError, ProxyBody, ProxyContext, Result};
 
 /// 处理一个普通 HTTP 请求（代理 absolute-form 或 MITM 后的 origin-form）。
 pub(crate) async fn handle(
@@ -61,10 +65,10 @@ async fn forward(
     }
 
     let (request_recorder, _request_done) = BodyRecorder::new(ctx.config.max_body_bytes);
-    let request_body = RecordingBody::new(body, request_recorder.clone());
 
     let mut captured_request = CapturedRequest {
         id: Uuid::new_v4(),
+        origin: Origin::Live,
         scheme: target.scheme,
         method: parts.method.as_str().to_string(),
         url: target.url.clone(),
@@ -94,56 +98,264 @@ async fn forward(
         );
     }
 
-    let pool_key = pool::PoolKey::new(
-        target.host.clone(),
-        target.port,
-        target.scheme == Scheme::Https,
-    );
-    let (mut sender, upstream_protocol) = match ctx.pool.acquire(&pool_key) {
-        // 复用已有的 HTTP/2 连接：同一连接上再开一条流。
-        Some(sender) => (sender, upstream::UpstreamProtocol::Http2),
-        None => {
-            let stream = match upstream::connect(
-                &target.host,
-                target.port,
-                target.scheme == Scheme::Https,
-                ctx.config.connect_timeout,
-                ctx.tls_client.clone(),
-            )
-            .await
-            {
-                Ok(stream) => stream,
-                Err(err) => {
-                    record_failure(
-                        &ctx,
-                        captured_request,
-                        &request_recorder,
-                        clock,
-                        err.to_string(),
-                    );
-                    return Err(err);
-                }
-            };
+    let mut upstream_headers = http1::filter_headers(&parts.headers);
+    for rule in &matched {
+        if let RuleAction::AddRequestHeader { name, value } = &rule.action {
+            apply_header(&mut upstream_headers, name, value, "请求头规则");
+        }
+    }
 
-            match upstream::handshake(stream).await {
-                Ok((sender, protocol)) => {
-                    // 只有 HTTP/2 连接可以留在池里给后续请求复用。
-                    if let Some(pooled) = sender.reuse() {
-                        ctx.pool.store(pool_key, pooled);
+    // 默认按原请求流式转发；断点命中时可能换成预读结果或编辑后的内容。
+    let mut send_method = parts.method.clone();
+    let mut send_url = target.url.clone();
+    let mut send_headers = upstream_headers;
+    let mut send_body: Option<ProxyBody> = None;
+    let mut body_mode = upstream::BodyMode::LiveStream;
+    let mut stream = Some(body);
+
+    if ctx.intercept.matches(&captured_request) {
+        match intercept_skip_reason(&parts.headers, parts.version, ctx.config.max_body_bytes) {
+            Some(reason) => ctx.log(
+                LogLevel::Info,
+                format!(
+                    "断点跳过 {} {}：{reason}",
+                    captured_request.method, captured_request.url
+                ),
+            ),
+            None => match ctx.intercept.reserve_slot() {
+                None => ctx.log(
+                    LogLevel::Info,
+                    format!(
+                        "断点跳过 {} {}：暂停队列已满",
+                        captured_request.method, captured_request.url
+                    ),
+                ),
+                Some(mut guard) => {
+                    let pre =
+                        match pre_read_body(&ctx, stream.as_mut().expect("原始请求体尚未发送"))
+                            .await
+                        {
+                            Ok(pre) => pre,
+                            Err(err) => {
+                                record_failure(
+                                    &ctx,
+                                    captured_request.clone(),
+                                    &request_recorder,
+                                    clock,
+                                    format!("断点预读请求体失败：{err}"),
+                                );
+                                return Err(EngineError::Other(format!("读取请求体失败：{err}")));
+                            }
+                        };
+
+                    match pre {
+                        PreRead::Interrupted { prefix, reason } => {
+                            // 预读超时或开关关闭：释放槽位，前缀与剩余流链接后按原请求转发。
+                            drop(guard);
+                            ctx.log(
+                                LogLevel::Info,
+                                format!(
+                                    "断点{reason}，按原请求转发 {} {}",
+                                    captured_request.method, captured_request.url
+                                ),
+                            );
+                            request_recorder.record(&prefix);
+                            let rest: ProxyBody = RecordingBody::new(
+                                stream.take().expect("原始请求体尚未发送"),
+                                request_recorder.clone(),
+                            )
+                            .map_err(|err| -> BoxError { Box::new(err) })
+                            .boxed();
+                            send_body = Some(PrefixedBody::new(prefix, rest).boxed());
+                            // 字节与 content-length 都没变，保留原始长度标记。
+                            body_mode = upstream::BodyMode::LiveStream;
+                        }
+                        PreRead::Complete(bytes) => {
+                            let snapshot = Arc::new(CapturedRequest {
+                                body: bytes.to_vec(),
+                                body_truncated: false,
+                                body_complete: true,
+                                // 暂停中的请求在 UI 里标记为断点来源；超时放行时仍按原请求入库。
+                                origin: Origin::Intercept,
+                                ..captured_request.clone()
+                            });
+                            let (sender, receiver) = oneshot::channel();
+                            let deadline = guard.publish(snapshot.clone(), sender);
+
+                            // D18：写入 pending 后复查开关，已关闭就直接放行，不产生暂停事件。
+                            let mut timed_out = false;
+                            let decision = if ctx.intercept.enabled() {
+                                // 来源从 Live 改为断点，按 id 覆盖列表里的旧记录。
+                                ctx.emit(EngineEvent::RequestStarted {
+                                    request: (*snapshot).clone(),
+                                });
+                                ctx.emit(EngineEvent::InterceptPaused {
+                                    id: snapshot.id,
+                                    summary: snapshot.summary(),
+                                });
+                                // 与 PendingSnapshot.remaining 共用同一个截止时间。
+                                match tokio::time::timeout_at(deadline.into(), receiver).await {
+                                    Ok(Ok(decision)) => Some(decision),
+                                    // drain 丢弃发送端：放行事件由关闭开关的路径统一发出。
+                                    Ok(Err(_)) => None,
+                                    Err(_) => {
+                                        timed_out = true;
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            drop(guard);
+
+                            if decision.is_some() || timed_out {
+                                ctx.emit(EngineEvent::InterceptResolved { id: snapshot.id });
+                            }
+                            if timed_out {
+                                ctx.log(
+                                    LogLevel::Info,
+                                    format!(
+                                        "断点等待超时，按原请求转发 {} {}",
+                                        captured_request.method, captured_request.url
+                                    ),
+                                );
+                            }
+
+                            match decision {
+                                Some(InterceptDecision::Continue(edit)) => {
+                                    match prepare_continue(
+                                        &matched,
+                                        captured_request.clone(),
+                                        edit,
+                                        &request_recorder,
+                                    ) {
+                                        Ok(prepared) => {
+                                            send_method = prepared.method;
+                                            send_url = prepared.url;
+                                            send_headers = prepared.headers;
+                                            send_body = Some(prepared.body);
+                                            body_mode = upstream::BodyMode::Edited;
+                                            captured_request = prepared.captured;
+                                        }
+                                        Err(message) => {
+                                            let mut failed = captured_request.clone();
+                                            failed.origin = Origin::Intercept;
+                                            record_failure(
+                                                &ctx,
+                                                failed,
+                                                &request_recorder,
+                                                clock,
+                                                message.clone(),
+                                            );
+                                            return Err(EngineError::Other(message));
+                                        }
+                                    }
+                                }
+                                Some(InterceptDecision::Respond {
+                                    status,
+                                    headers,
+                                    body,
+                                }) => {
+                                    captured_request.origin = Origin::Intercept;
+                                    captured_request.body = bytes.to_vec();
+                                    captured_request.body_truncated = false;
+                                    captured_request.body_complete = true;
+                                    let mut headers = respond_headers(headers);
+                                    apply_response_rules(&mut headers, &matched);
+                                    let status = respond_status(&ctx, status);
+                                    // 204/304/HEAD 在线上没有 body，落库保持一致。
+                                    let body = if status == StatusCode::NO_CONTENT
+                                        || status == StatusCode::NOT_MODIFIED
+                                        || captured_request.method.eq_ignore_ascii_case("HEAD")
+                                    {
+                                        Bytes::new()
+                                    } else {
+                                        Bytes::from(body)
+                                    };
+                                    return Ok(synthetic_response(
+                                        &ctx,
+                                        captured_request,
+                                        status,
+                                        headers,
+                                        body,
+                                        client_version,
+                                        clock,
+                                    ));
+                                }
+                                Some(InterceptDecision::Abort) => {
+                                    captured_request.origin = Origin::Intercept;
+                                    captured_request.body = bytes.to_vec();
+                                    captured_request.body_truncated = false;
+                                    captured_request.body_complete = true;
+                                    let mut headers = http::HeaderMap::new();
+                                    apply_header(
+                                        &mut headers,
+                                        "content-type",
+                                        "text/plain; charset=utf-8",
+                                        "断点中止",
+                                    );
+                                    apply_header(
+                                        &mut headers,
+                                        "x-packet-sniffer-intercept",
+                                        "abort",
+                                        "断点中止",
+                                    );
+                                    apply_response_rules(&mut headers, &matched);
+                                    return Ok(synthetic_response(
+                                        &ctx,
+                                        captured_request,
+                                        StatusCode::BAD_GATEWAY,
+                                        headers,
+                                        Bytes::from_static(b"Aborted by intercept\n"),
+                                        client_version,
+                                        clock,
+                                    ));
+                                }
+                                None => {
+                                    // 超时、关闭或 drain：用预读到的完整 body 按原请求转发。
+                                    request_recorder.record(&bytes);
+                                    request_recorder.finish();
+                                    send_body =
+                                        Some(Full::new(bytes).map_err(infallible_to_box).boxed());
+                                    body_mode = upstream::BodyMode::Edited;
+                                }
+                            }
+                        }
                     }
-                    (sender, protocol)
                 }
-                Err(err) => {
-                    record_failure(
-                        &ctx,
-                        captured_request,
-                        &request_recorder,
-                        clock,
-                        err.to_string(),
-                    );
-                    return Err(err);
-                }
-            }
+            },
+        }
+    }
+
+    let spec = upstream::UpstreamRequestSpec {
+        method: send_method,
+        url: send_url,
+        headers: send_headers,
+        body: send_body.unwrap_or_else(|| {
+            let body = stream.take().expect("原始请求体尚未发送");
+            RecordingBody::new(body, request_recorder.clone())
+                .map_err(|err| -> BoxError { Box::new(err) })
+                .boxed()
+        }),
+        body_mode,
+    };
+
+    let upstream::UpstreamResponse {
+        response,
+        protocol: upstream_protocol,
+        sender,
+        ..
+    } = match upstream::send_upstream(&ctx, spec).await {
+        Ok(sent) => sent,
+        Err(err) => {
+            record_failure(
+                &ctx,
+                captured_request,
+                &request_recorder,
+                clock,
+                err.to_string(),
+            );
+            return Err(err);
         }
     };
 
@@ -152,55 +364,6 @@ async fn forward(
         protocol = upstream_protocol.as_str(),
         "上游连接已建立"
     );
-
-    let mut upstream_headers = http1::filter_headers(&parts.headers);
-    let (upstream_uri, upstream_version) = match upstream_protocol {
-        upstream::UpstreamProtocol::Http1 => {
-            // h1 上游需要 Host：HTTP/2 客户端不发该首部，隧道内的 Host 也可能与真实目标不一致。
-            if let Ok(value) = HeaderValue::from_str(&target.authority()) {
-                upstream_headers.insert(::http::header::HOST, value);
-            }
-            (target.path.clone(), Version::HTTP_11)
-        }
-        upstream::UpstreamProtocol::Http2 => {
-            // HTTP/2 用 `:authority` 表达目标，Host 首部多余且可能与 URI 冲突。
-            upstream_headers.remove(::http::header::HOST);
-            (target.url.clone(), Version::HTTP_2)
-        }
-    };
-    for rule in &matched {
-        if let RuleAction::AddRequestHeader { name, value } = &rule.action {
-            apply_header(&mut upstream_headers, name, value, "请求头规则");
-        }
-    }
-
-    let mut upstream_request = Request::builder()
-        .method(parts.method.clone())
-        .uri(upstream_uri)
-        .version(upstream_version)
-        .body(request_body)?;
-    *upstream_request.headers_mut() = upstream_headers;
-
-    let response = match sender.send_request(upstream_request).await {
-        Ok(response) => response,
-        Err(err) => {
-            let snapshot = request_recorder.snapshot();
-            captured_request.body = snapshot.bytes;
-            captured_request.body_truncated = snapshot.truncated;
-            captured_request.body_complete = snapshot.finished;
-
-            let exchange = CapturedExchange {
-                request: captured_request,
-                response: None,
-                error: Some(err.to_string()),
-                duration_ms: clock.elapsed().as_millis() as u64,
-                completed_at: Some(Utc::now()),
-            };
-            ctx.store.upsert(exchange.clone());
-            ctx.emit(EngineEvent::RequestCompleted { exchange });
-            return Err(err);
-        }
-    };
 
     let (response_parts, response_body) = response.into_parts();
     let (response_recorder, mut response_done) = BodyRecorder::new(ctx.config.max_body_bytes);
@@ -214,11 +377,7 @@ async fn forward(
         .version(client_version)
         .body(tapped_body)?;
     let mut response_headers = http1::filter_headers(&response_parts.headers);
-    for rule in &matched {
-        if let RuleAction::AddResponseHeader { name, value } = &rule.action {
-            apply_header(&mut response_headers, name, value, "响应头规则");
-        }
-    }
+    apply_response_rules(&mut response_headers, &matched);
     *client_response.headers_mut() = response_headers;
 
     let request_snapshot = request_recorder.snapshot();
@@ -290,6 +449,229 @@ fn record_failure(
     ctx.emit(EngineEvent::RequestCompleted { exchange });
 }
 
+/// 只有已知大小、且不超过抓取上限的请求体才能完整预读后暂停。
+fn intercept_skip_reason(
+    headers: &http::HeaderMap,
+    version: Version,
+    max_body_bytes: usize,
+) -> Option<&'static str> {
+    if headers.contains_key(TRANSFER_ENCODING) {
+        return Some("请求体使用分块编码，大小未知");
+    }
+    match headers.get(CONTENT_LENGTH) {
+        Some(value) => match value
+            .to_str()
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            Some(length) if length > max_body_bytes as u64 => Some("请求体超过抓取上限"),
+            Some(_) => None,
+            None => Some("content-length 无法解析"),
+        },
+        None if version == Version::HTTP_2 => Some("HTTP/2 请求体大小未知"),
+        None => None,
+    }
+}
+
+enum PreRead {
+    Complete(Bytes),
+    /// 预读被时限或开关打断，已读前缀需要与剩余流链接后按原请求转发。
+    Interrupted {
+        prefix: Bytes,
+        reason: &'static str,
+    },
+}
+
+/// 逐帧预读请求体：不能用 `collect()`，超时或关闭时要保住剩余流的所有权。
+async fn pre_read_body(
+    ctx: &ProxyContext,
+    body: &mut Incoming,
+) -> std::result::Result<PreRead, String> {
+    let deadline = tokio::time::Instant::now() + ctx.config.pre_read_timeout;
+    let mut buffer = BytesMut::new();
+    loop {
+        if !ctx.intercept.enabled() {
+            return Ok(PreRead::Interrupted {
+                prefix: buffer.freeze(),
+                reason: "开关已关闭",
+            });
+        }
+        match tokio::time::timeout_at(deadline, body.frame()).await {
+            Err(_) => {
+                return Ok(PreRead::Interrupted {
+                    prefix: buffer.freeze(),
+                    reason: "预读超时",
+                })
+            }
+            Ok(None) => return Ok(PreRead::Complete(buffer.freeze())),
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    buffer.extend_from_slice(data);
+                }
+                // h2 不会用声明的 content-length 约束 DATA 帧，只能自己设上限。
+                if buffer.len() > ctx.config.max_body_bytes {
+                    return Ok(PreRead::Interrupted {
+                        prefix: buffer.freeze(),
+                        reason: "请求体超过抓取上限",
+                    });
+                }
+            }
+            Ok(Some(Err(err))) => return Err(err.to_string()),
+        }
+    }
+}
+
+struct PreparedContinue {
+    method: http::Method,
+    url: String,
+    headers: http::HeaderMap,
+    body: ProxyBody,
+    captured: CapturedRequest,
+}
+
+/// 校验并落地用户的编辑：先录制编辑后的 body，失败路径也能留下真实请求。
+fn prepare_continue(
+    matched: &[&rules::Rule],
+    mut captured: CapturedRequest,
+    edit: RequestEdit,
+    request_recorder: &BodyRecorder,
+) -> std::result::Result<PreparedContinue, String> {
+    if !edit.allow_incomplete {
+        match edit.body_state {
+            BodyState::Complete => {}
+            BodyState::Truncated => {
+                return Err("请求体被截断，无法直接放行；请先确认编辑后的 body".into())
+            }
+            BodyState::Missing => {
+                return Err("请求体未录完，无法直接放行；请先确认编辑后的 body".into())
+            }
+        }
+    }
+
+    // 校验失败也要留下用户确认过的 body，先录制再解析其余字段。
+    request_recorder.record(&edit.body);
+    request_recorder.finish();
+
+    let method = http::Method::from_bytes(edit.method.trim().as_bytes())
+        .map_err(|err| format!("无效的请求方法 {}：{err}", edit.method))?;
+
+    let mut headers = http::HeaderMap::new();
+    for header in &edit.headers {
+        let name = HeaderName::from_bytes(header.name.trim().as_bytes())
+            .map_err(|err| format!("无效的首部名称 {}：{err}", header.name))?;
+        let value = HeaderValue::from_str(&header.value)
+            .map_err(|err| format!("无效的首部值 {}：{err}", header.value))?;
+        headers.append(name, value);
+    }
+    let target = http1::resolve_edited_url(&edit.url)?;
+
+    let mut headers = http1::filter_headers(&headers);
+    // 编辑后的 body 由 hyper 重新计算长度，旧的长度与分块标记必须清掉。
+    headers.remove(CONTENT_LENGTH);
+    headers.remove(TRANSFER_ENCODING);
+    for rule in matched {
+        if let RuleAction::AddRequestHeader { name, value } = &rule.action {
+            apply_header(&mut headers, name, value, "请求头规则");
+        }
+    }
+
+    let snapshot = request_recorder.snapshot();
+
+    captured.origin = Origin::Intercept;
+    captured.method = method.as_str().to_string();
+    captured.scheme = target.scheme;
+    captured.url = target.url.clone();
+    captured.host = target.host.clone();
+    captured.port = target.port;
+    captured.path = target.path.clone();
+    captured.headers = http1::header_map_to_headers(&headers);
+    captured.body = snapshot.bytes;
+    captured.body_truncated = snapshot.truncated;
+    captured.body_complete = snapshot.finished;
+
+    Ok(PreparedContinue {
+        method,
+        url: target.url,
+        headers,
+        body: Full::new(Bytes::from(edit.body))
+            .map_err(infallible_to_box)
+            .boxed(),
+        captured,
+    })
+}
+
+/// 1xx 不能作为最终响应，hyper 会改写成 500 且与落库不一致，这里直接归为 502。
+fn respond_status(ctx: &ProxyContext, status: u16) -> StatusCode {
+    match StatusCode::from_u16(status) {
+        Ok(code) if (200..=599).contains(&status) => code,
+        _ => {
+            ctx.log(
+                LogLevel::Warn,
+                format!("断点响应状态码 {status} 无法直接返回，改用 502"),
+            );
+            StatusCode::BAD_GATEWAY
+        }
+    }
+}
+
+fn respond_headers(headers: Vec<(String, String)>) -> http::HeaderMap {
+    let mut map = http::HeaderMap::new();
+    for (name, value) in headers {
+        apply_header(&mut map, &name, &value, "断点响应头");
+    }
+    // 用户可能照抄了原始长度；body 由这里决定，长度必须重算。
+    map.remove(CONTENT_LENGTH);
+    map.remove(TRANSFER_ENCODING);
+    map
+}
+
+/// 不连上游直接回包：记录请求与合成响应，立即完成。来源由调用方决定。
+fn synthetic_response(
+    ctx: &ProxyContext,
+    captured_request: CapturedRequest,
+    status: StatusCode,
+    headers: http::HeaderMap,
+    body: Bytes,
+    client_version: Version,
+    clock: Instant,
+) -> Response<ProxyBody> {
+    let captured_response = CapturedResponse {
+        status: status.as_u16(),
+        status_text: http1::status_text(status),
+        version: http1::version_to_string(client_version),
+        headers: http1::header_map_to_headers(&headers),
+        body: body.to_vec(),
+        body_truncated: false,
+        body_complete: true,
+        trailers: Vec::new(),
+        received_at: Utc::now(),
+    };
+    let exchange = CapturedExchange {
+        request: captured_request,
+        response: Some(captured_response),
+        error: None,
+        duration_ms: clock.elapsed().as_millis() as u64,
+        completed_at: Some(Utc::now()),
+    };
+    ctx.store.upsert(exchange.clone());
+    ctx.emit(EngineEvent::RequestCompleted { exchange });
+
+    let mut response = Response::new(Full::new(body).map_err(infallible_to_box).boxed());
+    *response.status_mut() = status;
+    *response.version_mut() = client_version;
+    *response.headers_mut() = headers;
+    response
+}
+
+/// 所有返回给客户端的响应（含规则与断点合成响应）都要套用响应头规则。
+fn apply_response_rules(headers: &mut http::HeaderMap, matched: &[&rules::Rule]) {
+    for rule in matched {
+        if let RuleAction::AddResponseHeader { name, value } = &rule.action {
+            apply_header(headers, name, value, "响应头规则");
+        }
+    }
+}
+
 fn apply_header(headers: &mut http::HeaderMap, name: &str, value: &str, context: &str) {
     match (
         HeaderName::from_bytes(name.trim().as_bytes()),
@@ -346,38 +728,17 @@ fn short_circuit(
         &rule.name,
         "规则标记",
     );
-    for rule in matched {
-        if let RuleAction::AddResponseHeader { name, value } = &rule.action {
-            apply_header(&mut headers, name, value, "响应头规则");
-        }
-    }
+    apply_response_rules(&mut headers, matched);
 
-    let captured_response = CapturedResponse {
-        status: status_code.as_u16(),
-        status_text: http1::status_text(status_code),
-        version: http1::version_to_string(client_version),
-        headers: http1::header_map_to_headers(&headers),
-        body: bytes.to_vec(),
-        body_truncated: false,
-        body_complete: true,
-        trailers: Vec::new(),
-        received_at: Utc::now(),
-    };
-    let exchange = CapturedExchange {
-        request: captured_request,
-        response: Some(captured_response),
-        error: None,
-        duration_ms: clock.elapsed().as_millis() as u64,
-        completed_at: Some(Utc::now()),
-    };
-    ctx.store.upsert(exchange.clone());
-    ctx.emit(EngineEvent::RequestCompleted { exchange });
-
-    let mut response = Response::new(Full::new(bytes).map_err(|never| match never {}).boxed());
-    *response.status_mut() = status_code;
-    *response.version_mut() = client_version;
-    *response.headers_mut() = headers;
-    Ok(response)
+    Ok(synthetic_response(
+        ctx,
+        captured_request,
+        status_code,
+        headers,
+        bytes,
+        client_version,
+        clock,
+    ))
 }
 
 /// 判断转发目标是否就是代理自身的监听地址。
@@ -455,6 +816,43 @@ mod tests {
         assert!(is_self_target(&target("localhost", 8899), listen));
         assert!(is_self_target(&target("0.0.0.0", 8899), listen));
         assert!(is_self_target(&target("::1", 8899), listen));
+    }
+
+    // Value: protects=only known-size uploads pause, so chunked/oversized requests stream through; fails_when=skip returns None for chunked, over-limit, unparseable CL or h2 without CL; why_new=existing tests only cover self-target resolution; seam=none; no_claim=does not verify the forwarding path itself.
+    #[test]
+    fn intercept_skips_unknown_or_oversized_bodies() {
+        let limit = 1024;
+
+        let mut chunked = http::HeaderMap::new();
+        chunked.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert!(intercept_skip_reason(&chunked, Version::HTTP_11, limit).is_some());
+
+        let mut too_big = http::HeaderMap::new();
+        too_big.insert(CONTENT_LENGTH, HeaderValue::from_static("1025"));
+        assert!(
+            intercept_skip_reason(&too_big, Version::HTTP_11, limit).is_some(),
+            "超过抓取上限的 body 无法完整预读"
+        );
+
+        let mut unparseable = http::HeaderMap::new();
+        unparseable.insert(CONTENT_LENGTH, HeaderValue::from_static("not-a-number"));
+        assert!(intercept_skip_reason(&unparseable, Version::HTTP_11, limit).is_some());
+
+        assert!(
+            intercept_skip_reason(&http::HeaderMap::new(), Version::HTTP_2, limit).is_some(),
+            "h2 无 content-length 时大小未知"
+        );
+
+        let mut at_limit = http::HeaderMap::new();
+        at_limit.insert(CONTENT_LENGTH, HeaderValue::from_static("1024"));
+        assert!(
+            intercept_skip_reason(&at_limit, Version::HTTP_11, limit).is_none(),
+            "恰好等于上限仍可暂停"
+        );
+        assert!(
+            intercept_skip_reason(&http::HeaderMap::new(), Version::HTTP_11, limit).is_none(),
+            "h1 无 body 可暂停"
+        );
     }
 
     #[test]
