@@ -276,8 +276,14 @@ fn run(options: RunOptions) -> Result<()> {
     runtime.block_on(run_engine(settings, options.json))
 }
 
-async fn run_engine(settings: Settings, json: bool) -> Result<()> {
+async fn run_engine(mut settings: Settings, json: bool) -> Result<()> {
+    // 无界面模式没有解决断点的入口，开着开关只会让请求暂停到超时。
+    if settings.intercept_enabled {
+        eprintln!("无界面模式没有断点决定入口，已忽略保存的断点开关");
+        settings.intercept_enabled = false;
+    }
     let engine = Arc::new(ProxyEngine::new(settings.engine_config())?);
+    engine.set_intercept(false, Vec::new(), proxy_engine::DEFAULT_TIMEOUT);
     let bridge = EventBridge::spawn(engine.subscribe());
     let shutdown = engine.shutdown_token();
     let mut app = App::new(settings);
@@ -339,6 +345,8 @@ fn render_event(app: &mut App, event: &EngineEvent) -> Option<String> {
         }
         EngineEvent::RequestCompleted { exchange } => Some(format_exchange(exchange)),
         EngineEvent::Log { level, message } => Some(format!("[{level:?}] {message}")),
+        // 断点暂停是 GUI 交互，headless 输出不呈现。
+        EngineEvent::InterceptPaused { .. } | EngineEvent::InterceptResolved { .. } => None,
     }
 }
 
@@ -520,11 +528,12 @@ mod tests {
     #[test]
     fn formats_exchange_line() {
         use chrono::Utc;
-        use common::types::{CapturedExchange, CapturedRequest, Scheme};
+        use common::types::{CapturedExchange, CapturedRequest, Origin, Scheme};
 
         let exchange = CapturedExchange {
             request: CapturedRequest {
                 id: uuid::Uuid::new_v4(),
+                origin: Origin::Live,
                 scheme: Scheme::Http,
                 method: "GET".into(),
                 url: "http://example.com/".into(),

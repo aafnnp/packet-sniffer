@@ -5,6 +5,8 @@
 //! 2. CONNECT 隧道 + MITM 解密（客户端信任代理根证书，HTTP/1.1）；
 //! 3. CONNECT 隧道 + MITM 解密 + ALPN 协商出 HTTP/2（上游仍为 HTTP/1.1）。
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -14,14 +16,17 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use common::types::{CapturedExchange, EngineEvent, Scheme};
+use common::types::{
+    BodyState, CapturedExchange, EngineEvent, Header, InterceptDecision, Origin, RequestEdit,
+    RequestId, Scheme,
+};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use proxy_engine::rules::{Rule, RuleAction};
-use proxy_engine::{EngineConfig, MemoryStore, ProxyEngine};
+use proxy_engine::{EngineConfig, EngineError, InterceptFilter, MemoryStore, ProxyEngine};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -88,8 +93,8 @@ async fn spawn_tls_upstream_with_alpn(alpns: &[&[u8]]) -> (SocketAddr, String) {
     (addr, pem)
 }
 
-/// 同上，但额外返回上游累计接受的 TCP 连接数，用于验证连接复用。
-async fn spawn_tls_upstream_counting(alpns: &[&[u8]]) -> (SocketAddr, String, Arc<AtomicUsize>) {
+/// 生成一套测试用 TLS 身份：自签 CA、`localhost` 叶证书与给定 ALPN。
+fn tls_upstream_identity(alpns: &[&[u8]]) -> (rustls::ServerConfig, String) {
     let ca_key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -117,6 +122,12 @@ async fn spawn_tls_upstream_counting(alpns: &[&[u8]]) -> (SocketAddr, String, Ar
         )
         .unwrap();
     server_config.alpn_protocols = alpns.iter().map(|alpn| alpn.to_vec()).collect();
+    (server_config, ca_cert.pem())
+}
+
+/// 同上，但额外返回上游累计接受的 TCP 连接数，用于验证连接复用。
+async fn spawn_tls_upstream_counting(alpns: &[&[u8]]) -> (SocketAddr, String, Arc<AtomicUsize>) {
+    let (server_config, pem) = tls_upstream_identity(alpns);
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -169,7 +180,319 @@ async fn spawn_tls_upstream_counting(alpns: &[&[u8]]) -> (SocketAddr, String, Ar
         }
     });
 
-    (addr, ca_cert.pem(), accepted)
+    (addr, pem, accepted)
+}
+
+/// 明文 HTTP 上游：读完整请求体，回显请求行、`x-edited` 首部、body 长度与前 64 字节。
+async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let service = service_fn(|req: Request<Incoming>| async move {
+                    let line = format!("{} {} {:?}", req.method(), req.uri(), req.version());
+                    let edited = req
+                        .headers()
+                        .get("x-edited")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("-")
+                        .to_string();
+                    let framing = format!(
+                        "content-length={} transfer-encoding={}",
+                        req.headers()
+                            .get("content-length")
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("-"),
+                        req.headers()
+                            .get("transfer-encoding")
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("-"),
+                    );
+                    // 按原始字节回显，`0x80` 以上的 obs-text 不会经过字符串转换。
+                    let raw = req
+                        .headers()
+                        .get("x-raw")
+                        .map(|value| {
+                            value
+                                .as_bytes()
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<String>()
+                        })
+                        .unwrap_or_else(|| "-".to_string());
+                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    let preview =
+                        String::from_utf8_lossy(&bytes[..bytes.len().min(64)]).into_owned();
+                    let body = format!(
+                        "line:{line}\nx-edited:{edited}\nlen:{}\nframing:{framing}\nraw:{raw}\nbody:{preview}",
+                        bytes.len()
+                    );
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(body))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, accepted)
+}
+
+/// TLS + ALPN h2 上游：读完整请求体后回显长度，用于验证大体积 h2 上传不被截断。
+async fn spawn_h2_echo_upstream() -> (SocketAddr, String) {
+    let (server_config, pem) = tls_upstream_identity(&[b"h2"]);
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service = service_fn(|req: Request<Incoming>| async move {
+                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                        format!("len:{}", bytes.len()),
+                    ))))
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    (addr, pem)
+}
+
+/// TLS + ALPN h2 上游：响应体分三段慢速流出，用于验证响应流结束后连接仍可复用。
+async fn spawn_h2_slow_upstream() -> (SocketAddr, String, Arc<AtomicUsize>) {
+    let (server_config, pem) = tls_upstream_identity(&[b"h2"]);
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service = service_fn(|_req: Request<Incoming>| async move {
+                    let mut chunks = VecDeque::new();
+                    for index in 0..3 {
+                        chunks.push_back(Bytes::from(format!("chunk-{index};")));
+                    }
+                    let body = SlowBody {
+                        chunks,
+                        delay: None,
+                        delay_for: Duration::from_millis(40),
+                    };
+                    Ok::<_, std::convert::Infallible>(Response::new(body))
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    (addr, pem, accepted)
+}
+
+/// 按 `delay_for` 逐个产出数据块，模拟慢速流式响应。
+struct SlowBody {
+    chunks: VecDeque<Bytes>,
+    delay: Option<Pin<Box<tokio::time::Sleep>>>,
+    delay_for: Duration,
+}
+
+impl Body for SlowBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(sleep) = this.delay.as_mut() {
+            match sleep.as_mut().poll(cx) {
+                Poll::Ready(()) => this.delay = None,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let Some(chunk) = this.chunks.pop_front() else {
+            return Poll::Ready(None);
+        };
+        if !this.chunks.is_empty() {
+            this.delay = Some(Box::pin(tokio::time::sleep(this.delay_for)));
+        }
+        Poll::Ready(Some(Ok(Frame::data(chunk))))
+    }
+}
+
+/// 通过明文代理发一个 absolute-form 请求，读完响应体。
+async fn send_plain(
+    proxy_addr: SocketAddr,
+    method: &'static str,
+    url: String,
+    headers: Vec<(&'static str, &'static str)>,
+    body: Vec<u8>,
+) -> (u16, http::HeaderMap, Vec<u8>) {
+    let stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("HTTP/1.1 握手失败");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let mut builder = Request::builder().method(method).uri(url);
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let request = builder.body(Full::new(Bytes::from(body))).unwrap();
+    let response = sender.send_request(request).await.expect("代理请求失败");
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, body.to_vec())
+}
+
+/// 启动引擎并等待监听地址，返回引擎、事件流与运行任务。
+async fn start_engine(
+    config: EngineConfig,
+) -> (
+    Arc<ProxyEngine>,
+    broadcast::Receiver<EngineEvent>,
+    SocketAddr,
+    tokio::task::JoinHandle<proxy_engine::Result<()>>,
+) {
+    let engine = Arc::new(ProxyEngine::new(config).unwrap());
+    let mut events = engine.subscribe();
+    let run = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.run().await })
+    };
+    let addr = wait_for_started(&mut events).await;
+    (engine, events, addr, run)
+}
+
+async fn stop_engine(
+    engine: Arc<ProxyEngine>,
+    run: tokio::task::JoinHandle<proxy_engine::Result<()>>,
+    dir: PathBuf,
+) {
+    engine.shutdown_token().cancel();
+    run.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 等待指定条数的请求进入暂停队列。
+async fn wait_for_pending(engine: &ProxyEngine, count: usize) {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while engine.pending_intercepts().len() != count {
+        assert!(
+            Instant::now() < deadline,
+            "等待暂停队列为 {count} 超时，当前：{:?}",
+            engine.pending_intercepts()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// 轮询条件成立；用于等待异步释放（断开、drain）落地。
+async fn wait_for_condition(what: &str, predicate: impl Fn() -> bool) {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while !predicate() {
+        assert!(Instant::now() < deadline, "等待{what}超时");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// 收集 `count` 个 `InterceptPaused` 事件，返回暂停的请求 id。
+async fn collect_paused(
+    events: &mut broadcast::Receiver<EngineEvent>,
+    count: usize,
+) -> Vec<RequestId> {
+    let mut ids = Vec::new();
+    while ids.len() < count {
+        let event = tokio::time::timeout(IO_TIMEOUT, events.recv())
+            .await
+            .expect("等待断点暂停事件超时")
+            .expect("事件通道已关闭");
+        if let EngineEvent::InterceptPaused { id, .. } = event {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// 等待某个暂停 id 的解决事件。
+async fn wait_for_resolved(
+    events: &mut broadcast::Receiver<EngineEvent>,
+    target: RequestId,
+) -> bool {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Ok(EngineEvent::InterceptResolved { id })) if id == target => return true,
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => panic!("事件通道已关闭"),
+            Err(_) => return false,
+        }
+    }
+}
+
+/// 打开一条原始 TCP 连接，发出带 body 的 absolute-form POST，不等待响应。
+async fn open_paused_request(
+    proxy_addr: SocketAddr,
+    upstream: SocketAddr,
+    path: &str,
+    body: &[u8],
+) -> TcpStream {
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let request = format!(
+        "POST http://{upstream}{path} HTTP/1.1\r\nHost: {upstream}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    stream
+}
+
+/// 读取一条原始响应：头部与按 `content-length` 读取的 body。
+async fn read_raw_response(stream: &mut TcpStream) -> (String, Vec<u8>) {
+    let headers = read_headers(stream).await;
+    let length = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; length];
+    let _ = tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut body)).await;
+    (headers, body)
 }
 
 /// 只产出一段数据与一个尾部首部的最小 body，用于验证 trailers 的抓取与转发。
@@ -1078,4 +1401,835 @@ async fn serves_status_page_instead_of_proxying_itself() {
     shutdown.cancel();
     run.await.unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 断点 / 重放 / body 上限的端到端用例（CP1-CP4、EC2-EC6）。
+// ---------------------------------------------------------------------------
+
+/// CP1a：超过抓取上限的 h1 请求体仍完整转发，落库只保留前缀且标为截断。
+#[tokio::test]
+async fn body_over_capture_limit_is_forwarded_whole_and_recorded_truncated() {
+    let (upstream, _accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("limit-h1");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"))
+        .with_max_body_bytes(1024);
+    let (engine, _events, proxy_addr, run) = start_engine(config).await;
+
+    let (status, _headers, response) = send_plain(
+        proxy_addr,
+        "POST",
+        format!("http://{upstream}/upload"),
+        vec![],
+        vec![b'x'; 4096],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        String::from_utf8_lossy(&response).contains("len:4096"),
+        "上游应收到完整 body：{}",
+        String::from_utf8_lossy(&response)
+    );
+
+    let exchange = wait_for_exchange(&engine.store(), |exchange| {
+        exchange.request.path == "/upload"
+    })
+    .await;
+    assert_eq!(exchange.request.body.len(), 1024);
+    assert!(exchange.request.body_truncated);
+    assert!(
+        exchange.request.body_complete,
+        "录完并截断后应视为已结束：{:#?}",
+        exchange.request
+    );
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// CP1b：h2 上游同样按上限截断落库，但上游收到完整 body。
+#[tokio::test]
+async fn h2_body_over_capture_limit_is_forwarded_whole() {
+    let (upstream, upstream_ca_pem) = spawn_h2_echo_upstream().await;
+    let dir = temp_dir("limit-h2");
+    let upstream_ca_path = dir.join("upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca_pem).unwrap();
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"))
+        .with_max_body_bytes(1024)
+        .with_upstream_extra_root(Some(upstream_ca_path));
+    let (engine, _events, proxy_addr, run) = start_engine(config).await;
+    let proxy_ca_path = engine.ca_cert_path();
+
+    let tls = connect_tunnel_tls(
+        proxy_addr,
+        &proxy_ca_path,
+        &format!("localhost:{}", upstream.port()),
+        None,
+    )
+    .await;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/upload")
+        .header("host", "localhost")
+        .body(Full::new(Bytes::from(vec![b'y'; 4096])))
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&body).contains("len:4096"),
+        "h2 上游应收到完整 body：{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let exchange = wait_for_exchange(&engine.store(), |exchange| {
+        exchange.request.path == "/upload"
+    })
+    .await;
+    assert_eq!(exchange.request.body.len(), 1024);
+    assert!(exchange.request.body_truncated);
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// CP2：慢速 h2 响应体读完后连接仍留在池里，第二个请求复用同一条连接。
+#[tokio::test]
+async fn reuses_h2_connection_after_slow_streamed_response() {
+    let (upstream, upstream_ca_pem, accepted) = spawn_h2_slow_upstream().await;
+    let dir = temp_dir("pool-slow");
+    let upstream_ca_path = dir.join("upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca_pem).unwrap();
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"))
+        .with_upstream_extra_root(Some(upstream_ca_path));
+    let (engine, _events, proxy_addr, run) = start_engine(config).await;
+    let proxy_ca_path = engine.ca_cert_path();
+
+    let tls = connect_tunnel_tls(
+        proxy_addr,
+        &proxy_ca_path,
+        &format!("localhost:{}", upstream.port()),
+        None,
+    )
+    .await;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    for index in 0..2 {
+        let request = Request::builder()
+            .uri(format!("/slow/{index}"))
+            .header("host", "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        for chunk in ["chunk-0;", "chunk-1;", "chunk-2;"] {
+            assert!(
+                text.contains(chunk),
+                "第 {index} 次响应缺少 {chunk}：{text}"
+            );
+        }
+    }
+
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "慢速响应读完后应复用同一条 h2 连接"
+    );
+    stop_engine(engine, run, dir).await;
+}
+
+/// CP3a：Continue 用编辑后的方法、URL、首部与 body 发上游，记录来源标记为断点。
+#[tokio::test]
+async fn continue_decision_sends_the_edited_request() {
+    let (upstream, accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-continue");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, mut events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(5));
+
+    let client = tokio::spawn(send_plain(
+        proxy_addr,
+        "POST",
+        format!("http://{upstream}/original"),
+        vec![("x-original", "1")],
+        b"original".to_vec(),
+    ));
+    let id = collect_paused(&mut events, 1).await[0];
+    let pending = engine.pending_request(id).expect("暂停中应能取到完整请求");
+    assert_eq!(pending.path, "/original");
+
+    let edit = RequestEdit {
+        method: "PUT".into(),
+        url: format!("http://{upstream}/edited"),
+        headers: vec![Header::new("x-edited", "yes")],
+        body: b"edited-body".to_vec(),
+        body_state: BodyState::Complete,
+        allow_incomplete: false,
+    };
+    assert!(engine.resolve_intercept(id, InterceptDecision::Continue(edit)));
+
+    let (status, _headers, body) = client.await.unwrap();
+    assert_eq!(status, 200);
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("line:PUT /edited"), "{text}");
+    assert!(text.contains("x-edited:yes"), "{text}");
+    assert!(text.contains("len:11"), "{text}");
+    assert!(text.contains("body:edited-body"), "{text}");
+
+    let exchange = wait_for_exchange(&engine.store(), |exchange| {
+        exchange.request.path == "/edited"
+    })
+    .await;
+    assert_eq!(exchange.request.id, id);
+    assert_eq!(exchange.request.origin, Origin::Intercept);
+    assert_eq!(exchange.request.method, "PUT");
+    assert_eq!(exchange.request.body, b"edited-body");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    stop_engine(engine, run, dir).await;
+}
+
+// Value: protects=engine rejects Continue when the editor did not confirm an incomplete body; fails_when=the paused request is forwarded or the reject is not recorded; why_new=continue e2e only covers a complete edit and replay e2e covers the replay API; seam=none; no_claim=body completeness of the pre-read only.
+#[tokio::test]
+async fn continue_with_incomplete_body_is_rejected() {
+    let (upstream, accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-incomplete-continue");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, mut events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(5));
+
+    let client = tokio::spawn(send_plain(
+        proxy_addr,
+        "POST",
+        format!("http://{upstream}/incomplete"),
+        vec![],
+        b"original".to_vec(),
+    ));
+    let id = collect_paused(&mut events, 1).await[0];
+    let edit = RequestEdit {
+        method: "POST".into(),
+        url: format!("http://{upstream}/incomplete"),
+        headers: Vec::new(),
+        body: b"original".to_vec(),
+        body_state: BodyState::Truncated,
+        allow_incomplete: false,
+    };
+    assert!(engine.resolve_intercept(id, InterceptDecision::Continue(edit)));
+
+    let (status, _headers, _body) = client.await.unwrap();
+    assert_eq!(status, 502, "不完整 body 未确认时拒绝放行");
+
+    let exchange = wait_for_exchange(&engine.store(), |exchange| exchange.request.id == id).await;
+    assert_eq!(exchange.request.origin, Origin::Intercept);
+    assert!(exchange.response.is_none());
+    let error = exchange.error.expect("拒绝原因应落库");
+    assert!(error.contains("截断"), "{error}");
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "不应连接上游");
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// CP3f：断点过滤器不命中时请求直接转发，不进入暂停队列。
+// Value: protects=intercept filters gate pausing so unmatched traffic stays live; fails_when=a non-matching request pauses or a matching one is forwarded; why_new=filter unit test covers matches() but no e2e proves forward() consults it; seam=none; no_claim=filter persistence/UI wiring is not exercised.
+#[tokio::test]
+async fn intercept_filters_gate_pausing() {
+    let (upstream, _accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-filter-gate");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, mut events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(
+        true,
+        vec![InterceptFilter {
+            method: Some("POST".into()),
+            url_contains: "/match".into(),
+            host_suffix: String::new(),
+        }],
+        Duration::from_secs(5),
+    );
+
+    // 不命中：GET /other 立即转发并正常完成。
+    let (status, _headers, _body) = send_plain(
+        proxy_addr,
+        "GET",
+        format!("http://{upstream}/other"),
+        vec![],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, 200, "未命中过滤器的请求不应暂停");
+    assert!(engine.pending_intercepts().is_empty());
+
+    // 命中：POST /match 暂停，等用户处理。
+    let client = tokio::spawn(send_plain(
+        proxy_addr,
+        "POST",
+        format!("http://{upstream}/match"),
+        vec![],
+        b"hit".to_vec(),
+    ));
+    let id = collect_paused(&mut events, 1).await[0];
+    assert_eq!(engine.pending_intercepts().len(), 1);
+    assert!(engine.resolve_intercept(id, InterceptDecision::Abort));
+    let (status, _headers, _body) = client.await.unwrap();
+    assert_eq!(status, 502, "中止返回合成响应");
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// CP3b：Respond 不连上游直接回包，伪造的 content-length 会被重算。
+#[tokio::test]
+async fn respond_decision_returns_synthetic_response() {
+    let (upstream, accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-respond");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, mut events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(5));
+
+    let client = tokio::spawn(send_plain(
+        proxy_addr,
+        "POST",
+        format!("http://{upstream}/synthetic"),
+        vec![],
+        b"request".to_vec(),
+    ));
+    let id = collect_paused(&mut events, 1).await[0];
+    assert!(engine.resolve_intercept(
+        id,
+        InterceptDecision::Respond {
+            status: 201,
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("content-length".into(), "999".into()),
+            ],
+            body: br#"{"synthetic":true}"#.to_vec(),
+        }
+    ));
+
+    let (status, headers, body) = client.await.unwrap();
+    assert_eq!(status, 201);
+    assert_eq!(String::from_utf8_lossy(&body), r#"{"synthetic":true}"#);
+    assert_eq!(
+        headers.get("content-length").and_then(|v| v.to_str().ok()),
+        Some("18"),
+        "content-length 必须按实际 body 重算"
+    );
+
+    let exchange = wait_for_exchange(&engine.store(), |exchange| {
+        exchange.request.path == "/synthetic"
+    })
+    .await;
+    assert_eq!(exchange.request.origin, Origin::Intercept);
+    assert_eq!(exchange.response.expect("应记录合成响应").status, 201);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "Respond 不应连上游");
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// CP3c：Abort 返回 502 与断点标记，记录合成响应且不连上游。
+#[tokio::test]
+async fn abort_decision_returns_502_without_upstream() {
+    let (upstream, accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-abort");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, mut events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(5));
+
+    let client = tokio::spawn(send_plain(
+        proxy_addr,
+        "POST",
+        format!("http://{upstream}/abort"),
+        vec![],
+        b"request".to_vec(),
+    ));
+    let id = collect_paused(&mut events, 1).await[0];
+    assert!(engine.resolve_intercept(id, InterceptDecision::Abort));
+
+    let (status, headers, body) = client.await.unwrap();
+    assert_eq!(status, 502);
+    assert_eq!(
+        headers
+            .get("x-packet-sniffer-intercept")
+            .and_then(|v| v.to_str().ok()),
+        Some("abort")
+    );
+    assert_eq!(String::from_utf8_lossy(&body), "Aborted by intercept\n");
+
+    let exchange = wait_for_exchange(&engine.store(), |exchange| {
+        exchange.request.path == "/abort"
+    })
+    .await;
+    assert_eq!(exchange.request.origin, Origin::Intercept);
+    assert_eq!(exchange.response.expect("应记录合成响应").status, 502);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "Abort 不应连上游");
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// CP3d：决定超时后按原请求转发，记录来源仍是 Live。
+#[tokio::test]
+async fn intercept_timeout_forwards_the_original_request() {
+    let (upstream, _accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-timeout");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, mut events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_millis(300));
+
+    let client = tokio::spawn(send_plain(
+        proxy_addr,
+        "GET",
+        format!("http://{upstream}/timeout"),
+        vec![],
+        Vec::new(),
+    ));
+    let id = collect_paused(&mut events, 1).await[0];
+    let (status, _headers, body) = client.await.unwrap();
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("line:GET /timeout"));
+
+    assert!(
+        wait_for_resolved(&mut events, id).await,
+        "超时应发出解决事件"
+    );
+    wait_for_condition("暂停队列清空", || {
+        engine.pending_intercepts().is_empty()
+    })
+    .await;
+
+    let exchange = wait_for_exchange(&engine.store(), |exchange| {
+        exchange.request.path == "/timeout"
+    })
+    .await;
+    assert_eq!(exchange.request.origin, Origin::Live);
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// CP4a：重放完整记录，走同一发送路径并标记来源为 Replay。
+#[tokio::test]
+async fn replay_sends_recorded_request_and_marks_origin() {
+    let (upstream, accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("replay-ok");
+    let engine = ProxyEngine::new(
+        EngineConfig::new()
+            .with_port(0)
+            .with_ca_dir(dir.join("certs")),
+    )
+    .unwrap();
+
+    let edit = RequestEdit {
+        method: "POST".into(),
+        url: format!("http://{upstream}/replayed"),
+        headers: vec![Header::new("x-edited", "yes")],
+        body: b"replay-body".to_vec(),
+        body_state: BodyState::Complete,
+        allow_incomplete: false,
+    };
+    let id = engine.replay(edit).await.unwrap();
+    let exchange = engine.store().get(id).expect("重放应落库");
+    assert_eq!(exchange.request.origin, Origin::Replay);
+    assert_eq!(exchange.request.path, "/replayed");
+    assert_eq!(exchange.request.body, b"replay-body");
+    let response = exchange.response.expect("应记录重放响应");
+    assert_eq!(response.status, 200);
+    assert!(
+        String::from_utf8_lossy(&response.body).contains("x-edited:yes"),
+        "上游应看到重放首部：{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// CP4b：截断或未录完的 body 默认拒绝，且不产生任何记录。
+#[tokio::test]
+async fn replay_rejects_incomplete_bodies_by_default() {
+    let dir = temp_dir("replay-incomplete");
+    let engine = ProxyEngine::new(
+        EngineConfig::new()
+            .with_port(0)
+            .with_ca_dir(dir.join("certs")),
+    )
+    .unwrap();
+
+    for (state, needle) in [
+        (BodyState::Truncated, "截断"),
+        (BodyState::Missing, "未录完"),
+    ] {
+        let edit = RequestEdit {
+            method: "GET".into(),
+            url: "http://127.0.0.1:1/".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            body_state: state,
+            allow_incomplete: false,
+        };
+        let err = engine.replay(edit).await.unwrap_err();
+        assert!(
+            matches!(err, EngineError::IncompleteBody(reason) if reason == needle),
+            "应拒绝 {state:?}：{err:?}"
+        );
+    }
+    assert!(engine.store().list_all().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// CP4c：显式允许不完整 body 时完整发送，落库仍按上限截断。
+#[tokio::test]
+async fn replay_allows_incomplete_body_and_still_truncates_record() {
+    // h2 回声只回 `len:N`（6 字节），不会被 8 字节上限截掉，便于验证上游收到全文。
+    let (upstream, upstream_ca_pem) = spawn_h2_echo_upstream().await;
+    let dir = temp_dir("replay-truncated");
+    let upstream_ca_path = dir.join("upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca_pem).unwrap();
+    let engine = ProxyEngine::new(
+        EngineConfig::new()
+            .with_port(0)
+            .with_ca_dir(dir.join("certs"))
+            .with_max_body_bytes(8)
+            .with_upstream_extra_root(Some(upstream_ca_path)),
+    )
+    .unwrap();
+
+    let edit = RequestEdit {
+        method: "POST".into(),
+        url: format!("https://localhost:{}/partial", upstream.port()),
+        headers: Vec::new(),
+        body: b"0123456789abcdefghij".to_vec(),
+        body_state: BodyState::Truncated,
+        allow_incomplete: true,
+    };
+    let id = engine.replay(edit).await.unwrap();
+    let exchange = engine.store().get(id).expect("重放应落库");
+    assert_eq!(exchange.request.body.len(), 8);
+    assert!(exchange.request.body_truncated);
+    let response = exchange.response.expect("应记录重放响应");
+    assert!(
+        String::from_utf8_lossy(&response.body).contains("len:20"),
+        "上游应收到完整 20 字节：{}",
+        String::from_utf8_lossy(&response.body)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// CP4d：上游连不上时重放返回错误，并留下带错误信息的失败记录。
+#[tokio::test]
+async fn replay_failure_is_recorded() {
+    let dir = temp_dir("replay-dead");
+    let engine = ProxyEngine::new(
+        EngineConfig::new()
+            .with_port(0)
+            .with_ca_dir(dir.join("certs")),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = listener.local_addr().unwrap();
+    drop(listener);
+
+    let edit = RequestEdit {
+        method: "GET".into(),
+        url: format!("http://{dead}/dead"),
+        headers: Vec::new(),
+        body: Vec::new(),
+        body_state: BodyState::Complete,
+        allow_incomplete: false,
+    };
+    assert!(engine.replay(edit).await.is_err());
+
+    let records = engine.store().list_all();
+    assert_eq!(records.len(), 1, "失败应落一条记录：{records:#?}");
+    let failure = &records[0];
+    assert_eq!(failure.request.origin, Origin::Replay);
+    assert!(failure.response.is_none());
+    assert!(failure.error.is_some(), "失败记录应带错误信息");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// EC2：暂停中客户端断开，槽位随请求释放，既不转发也不落库。
+#[tokio::test]
+async fn client_disconnect_while_paused_releases_the_slot() {
+    let (upstream, accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-disconnect");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, _events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(5));
+
+    let stream = open_paused_request(proxy_addr, upstream, "/drop", b"drop").await;
+    wait_for_pending(&engine, 1).await;
+    drop(stream);
+
+    wait_for_condition("暂停队列清空", || {
+        engine.pending_intercepts().is_empty()
+    })
+    .await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "断开后不应转发");
+    assert!(engine.store().list_all().is_empty(), "断开后不应落库");
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// EC3：暂停队列满 8 条后，第 9 条直接放行；关闭开关能放行全部暂停请求。
+#[tokio::test]
+async fn pending_queue_caps_at_eight_and_drains_on_disable() {
+    let (upstream, _accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-full");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, _events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(10));
+
+    let mut paused = Vec::new();
+    for index in 0..8 {
+        paused.push(
+            open_paused_request(proxy_addr, upstream, &format!("/queue-{index}"), b"body").await,
+        );
+    }
+    wait_for_pending(&engine, 8).await;
+
+    let (status, _headers, body) = send_plain(
+        proxy_addr,
+        "POST",
+        format!("http://{upstream}/overflow"),
+        vec![],
+        b"body".to_vec(),
+    )
+    .await;
+    assert_eq!(status, 200, "队列满时应直接放行");
+    assert!(String::from_utf8_lossy(&body).contains("len:4"));
+    assert_eq!(engine.pending_intercepts().len(), 8);
+
+    engine.set_intercept(false, vec![], proxy_engine::DEFAULT_TIMEOUT);
+    for stream in &mut paused {
+        let (headers, body) = read_raw_response(stream).await;
+        assert!(headers.starts_with("HTTP/1.1 200"), "放行失败：{headers}");
+        assert!(String::from_utf8_lossy(&body).contains("len:4"));
+    }
+    wait_for_condition("暂停队列清空", || {
+        engine.pending_intercepts().is_empty()
+    })
+    .await;
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// EC5：关闭开关会放行全部暂停请求，并为每个 id 发一条解决事件。
+#[tokio::test]
+async fn disabling_intercept_drains_and_emits_resolved_events() {
+    let (upstream, _accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-drain");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, mut events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(10));
+
+    let mut paused = Vec::new();
+    for index in 0..2 {
+        paused.push(
+            open_paused_request(proxy_addr, upstream, &format!("/drain-{index}"), b"body").await,
+        );
+    }
+    wait_for_pending(&engine, 2).await;
+    let ids: Vec<RequestId> = engine
+        .pending_intercepts()
+        .iter()
+        .map(|snapshot| snapshot.id)
+        .collect();
+
+    engine.set_intercept(false, vec![], proxy_engine::DEFAULT_TIMEOUT);
+    for stream in &mut paused {
+        let (headers, body) = read_raw_response(stream).await;
+        assert!(headers.starts_with("HTTP/1.1 200"), "放行失败：{headers}");
+        assert!(String::from_utf8_lossy(&body).contains("len:4"));
+    }
+    for id in ids {
+        assert!(
+            wait_for_resolved(&mut events, id).await,
+            "每个暂停 id 都应收到解决事件"
+        );
+    }
+    wait_for_condition("暂停队列清空", || {
+        engine.pending_intercepts().is_empty()
+    })
+    .await;
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// EC4：终态 Block 规则先于断点生效，拦截命中也不会暂停。
+#[tokio::test]
+async fn block_rule_short_circuits_before_intercept() {
+    let (upstream, accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-block");
+    let rule = Rule::new("block-intercept", RuleAction::Block { status: 403 }).with_url("/blocked");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"))
+        .with_rules(vec![rule]);
+    let (engine, mut events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(5));
+
+    let (status, headers, _body) = send_plain(
+        proxy_addr,
+        "GET",
+        format!("http://{upstream}/blocked"),
+        vec![],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(
+        headers
+            .get("x-packet-sniffer-rule")
+            .and_then(|v| v.to_str().ok()),
+        Some("block-intercept")
+    );
+
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut saw_paused = false;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Ok(EngineEvent::InterceptPaused { .. })) => {
+                saw_paused = true;
+                break;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert!(!saw_paused, "Block 规则命中后不应产生暂停事件");
+    assert!(engine.pending_intercepts().is_empty());
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "Block 不应连上游");
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// EC6：请求体持续慢速到达，预读超时后按原请求转发，body 仍完整记录。
+#[tokio::test]
+async fn pre_read_timeout_forwards_without_pausing() {
+    let (upstream, _accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-slow-body");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"))
+        .with_pre_read_timeout(Duration::from_millis(300));
+    let (engine, mut events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(5));
+
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let headers = format!(
+        "POST http://{upstream}/slow-body HTTP/1.1\r\nHost: {upstream}\r\nContent-Length: 10\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    stream.write_all(b"a").await.unwrap();
+
+    // 超过预读时限后再发完剩余 body。
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    stream.write_all(b"bcdefghij").await.unwrap();
+
+    let (response_headers, body) = read_raw_response(&mut stream).await;
+    assert!(
+        response_headers.starts_with("HTTP/1.1 200"),
+        "预读超时应按原请求转发：{response_headers}"
+    );
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("len:10"));
+    // 预读中断没有改动字节，上游必须仍按 Content-Length 收，而不是 chunked。
+    assert!(
+        text.contains("framing:content-length=10 transfer-encoding=-"),
+        "上游收到的分帧不对：{text}"
+    );
+
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut saw_paused = false;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Ok(EngineEvent::InterceptPaused { .. })) => {
+                saw_paused = true;
+                break;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert!(!saw_paused, "预读超时不应产生暂停事件");
+
+    let exchange = wait_for_exchange(&engine.store(), |exchange| {
+        exchange.request.path == "/slow-body"
+    })
+    .await;
+    assert_eq!(exchange.request.body, b"abcdefghij");
+    assert!(!exchange.request.body_truncated);
+    assert_eq!(exchange.request.origin, Origin::Live);
+
+    stop_engine(engine, run, dir).await;
+}
+
+/// 首部值里的 obs-text（0x80 以上字节）必须原样到达上游，不能经过有损字符串转换。
+#[tokio::test]
+async fn live_forward_preserves_obs_text_headers() {
+    let (upstream, _accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("obs-text-header");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, _events, proxy_addr, run) = start_engine(config).await;
+
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut request =
+        format!("GET http://{upstream}/obs-text HTTP/1.1\r\nHost: {upstream}\r\nx-raw: ")
+            .into_bytes();
+    request.push(0xE9);
+    request.extend_from_slice(b"\r\n\r\n");
+    stream.write_all(&request).await.unwrap();
+
+    let (response_headers, body) = read_raw_response(&mut stream).await;
+    assert!(
+        response_headers.starts_with("HTTP/1.1 200"),
+        "请求应被转发：{response_headers}"
+    );
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains("raw:e9"),
+        "obs-text 首部在转发中被改写：{text}"
+    );
+
+    stop_engine(engine, run, dir).await;
 }

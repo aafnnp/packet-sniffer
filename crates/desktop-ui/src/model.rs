@@ -10,12 +10,15 @@ use std::thread;
 use std::time::Duration;
 
 use async_channel::Receiver;
-use common::types::{EngineEvent, LogLevel, RequestId, RequestSummary, Scheme};
+use common::types::{
+    BodyState, CapturedRequest, EngineEvent, Header, InterceptDecision, LogLevel, RequestEdit,
+    RequestId, RequestSummary, Scheme,
+};
 use desktop::app::{App, EngineStatus};
 use desktop::bridge::EventBridge;
 use desktop::state::{Settings, Theme as AppearanceSetting, default_settings_path};
 use desktop::storage::{Annotation, Highlight, HistoryStore, default_history_path};
-use proxy_engine::ProxyEngine;
+use proxy_engine::{InterceptFilter, PendingSnapshot, ProxyEngine};
 
 use crate::format;
 use crate::ui::icons::IconName;
@@ -25,7 +28,146 @@ pub enum View {
     Traffic,
     Settings,
     Rules,
+    Editor,
 }
+
+/// 编辑器草稿的来源：历史记录，或暂停中的断点请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorSource {
+    Replay(RequestId),
+    Intercept(RequestId),
+}
+
+impl EditorSource {
+    pub fn id(self) -> RequestId {
+        match self {
+            EditorSource::Replay(id) | EditorSource::Intercept(id) => id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorTab {
+    Headers,
+    Query,
+    Body,
+}
+
+impl EditorTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            EditorTab::Headers => "首部",
+            EditorTab::Query => "查询",
+            EditorTab::Body => "正文",
+        }
+    }
+}
+
+/// 草稿里的正文：能按 UTF-8 解码的文本可编辑，二进制原样保留。
+#[derive(Debug, Clone)]
+pub enum DraftBody {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl DraftBody {
+    fn from_bytes(body: &[u8]) -> Self {
+        match std::str::from_utf8(body) {
+            Ok(text) => DraftBody::Text(text.to_string()),
+            Err(_) => DraftBody::Binary(body.to_vec()),
+        }
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            DraftBody::Text(text) => Some(text),
+            DraftBody::Binary(_) => None,
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        match self {
+            DraftBody::Text(text) => text.as_bytes().to_vec(),
+            DraftBody::Binary(body) => body.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorDraft {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: DraftBody,
+    pub body_state: BodyState,
+    pub allow_incomplete: bool,
+    pub tab: EditorTab,
+    /// 「直接返回」展开后，主按钮改为返回这里的合成响应。
+    pub respond_open: bool,
+    pub respond_status: String,
+    pub respond_headers: Vec<(String, String)>,
+    pub respond_body: String,
+}
+
+impl EditorDraft {
+    fn from_edit(edit: RequestEdit) -> Self {
+        Self {
+            method: edit.method,
+            url: edit.url,
+            headers: edit
+                .headers
+                .into_iter()
+                .map(|header| (header.name, header.value))
+                .collect(),
+            body: match edit.body_state {
+                BodyState::Missing => DraftBody::Text(String::new()),
+                _ => DraftBody::from_bytes(&edit.body),
+            },
+            body_state: edit.body_state,
+            allow_incomplete: edit.allow_incomplete,
+            tab: EditorTab::Headers,
+            respond_open: false,
+            respond_status: "200".to_string(),
+            respond_headers: Vec::new(),
+            respond_body: String::new(),
+        }
+    }
+
+    pub fn incomplete(&self) -> bool {
+        self.body_state != BodyState::Complete
+    }
+
+    /// 校验并组装放行 / 重放用的请求；错误信息直接给界面。
+    fn validated_edit(&self) -> Result<RequestEdit, &'static str> {
+        if self.incomplete() && !self.allow_incomplete {
+            return Err("请求体不完整，勾选「仍然发送」后才能发送");
+        }
+        if url::Url::parse(self.url.trim()).is_err() {
+            return Err("URL 无效");
+        }
+        Ok(self.to_edit())
+    }
+
+    /// 组装发送用的请求；空首部名直接丢弃，值保持原样（可能含签名字段）。
+    pub fn to_edit(&self) -> RequestEdit {
+        RequestEdit {
+            method: self.method.trim().to_uppercase(),
+            url: self.url.trim().to_string(),
+            headers: self
+                .headers
+                .iter()
+                .filter(|(name, _)| !name.trim().is_empty())
+                .map(|(name, value)| Header::new(name.trim(), value.as_str()))
+                .collect(),
+            body: self.body.bytes(),
+            body_state: self.body_state,
+            allow_incomplete: self.allow_incomplete,
+        }
+    }
+}
+
+/// 按来源保留的草稿上限；超过后淘汰最旧的。
+const DRAFT_CAPACITY: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -238,6 +380,9 @@ impl Status {
     }
 }
 
+/// 后台重放线程回传结果的通道。
+type ReplayOutcomes = Arc<Mutex<Vec<(EditorSource, Result<RequestId, String>)>>>;
+
 pub struct Model {
     pub app: App,
     pub settings: Settings,
@@ -277,6 +422,21 @@ pub struct Model {
     engine: Option<Arc<ProxyEngine>>,
     runtime: Option<tokio::runtime::Runtime>,
     failure: Arc<Mutex<Option<String>>>,
+    /// 重放任务在后台线程结束后把来源与 id/错误放回这里，由 `poll` 消费。
+    replay_outcomes: ReplayOutcomes,
+    pending_replay: Option<RequestId>,
+    /// 按来源保留的未发送草稿，最近使用的排在末尾。
+    drafts: Vec<(EditorSource, EditorDraft)>,
+    editor_source: Option<EditorSource>,
+    /// 打开时请求就已结束：整页空态，不进入编辑态。
+    editor_ended: bool,
+    pub editor_sending: bool,
+    /// 最近一次轮询到的暂停队列；剩余时间从大到小，第一条即最近暂停的。
+    pending: Vec<PendingSnapshot>,
+    /// 轮询缓存：id 集合与整秒剩余时间不变就不重绘。
+    pending_ticks: Vec<(RequestId, u64)>,
+    /// 已推给引擎的过滤器；设置页里的 `intercept_filter` 只是草稿。
+    intercept_filter_applied: InterceptFilter,
     started: bool,
 }
 
@@ -338,6 +498,7 @@ impl Model {
         }
         let history_count = store.as_ref().map_or(0, HistoryStore::count);
         let draft = SettingsDraft::from_settings(&settings);
+        let intercept_filter_applied = settings.intercept_filter.clone();
         let mut model = Self {
             app,
             settings,
@@ -377,6 +538,15 @@ impl Model {
             engine: None,
             runtime: None,
             failure: Arc::new(Mutex::new(None)),
+            replay_outcomes: Arc::new(Mutex::new(Vec::new())),
+            pending_replay: None,
+            drafts: Vec::new(),
+            editor_source: None,
+            editor_ended: false,
+            editor_sending: false,
+            pending: Vec::new(),
+            pending_ticks: Vec::new(),
+            intercept_filter_applied,
             started: false,
         };
         for summary in model.app.requests.iter() {
@@ -425,6 +595,37 @@ impl Model {
             });
             changed = true;
         }
+        let outcomes = self
+            .replay_outcomes
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        for (source, outcome) in outcomes {
+            self.editor_sending = false;
+            match outcome {
+                Ok(id) => {
+                    // 只关闭发起重放的那个编辑器；期间打开的断点编辑页要保留。
+                    if self.editor_source == Some(source) {
+                        self.editor_source = None;
+                        if self.view == View::Editor {
+                            self.view = View::Traffic;
+                        }
+                    }
+                    self.status.error = None;
+                    self.pending_replay = Some(id);
+                }
+                // 失败时保留编辑器与草稿，用户可以改完再发。
+                Err(message) => self.status.error = Some(format!("发送失败：{message}")),
+            }
+            changed = true;
+        }
+        if let Some(id) = self.pending_replay
+            && self.app.exchange(id).is_some()
+        {
+            self.selected = Some(id);
+            self.pending_replay = None;
+            changed = true;
+        }
         let update_events = self
             .update_events
             .lock()
@@ -434,10 +635,35 @@ impl Model {
             self.apply_update_event(event);
             changed = true;
         }
+        if self.refresh_pending() {
+            changed = true;
+        }
         if changed {
             self.refresh();
         }
         changed
+    }
+
+    /// 每 120ms 轮询一次暂停队列，但只有 id 集合或整秒剩余时间变化才触发重绘。
+    fn refresh_pending(&mut self) -> bool {
+        let mut snapshots = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.pending_intercepts())
+            .unwrap_or_default();
+        // 最近暂停的剩余时间最长；队列切换与「最近一条」都按这个顺序。
+        snapshots.sort_by_key(|left| std::cmp::Reverse(left.remaining));
+        let mut ticks: Vec<(RequestId, u64)> = snapshots
+            .iter()
+            .map(|snapshot| (snapshot.id, snapshot.remaining.as_secs()))
+            .collect();
+        ticks.sort_by_key(|(id, _)| *id);
+        if ticks == self.pending_ticks {
+            return false;
+        }
+        self.pending = snapshots;
+        self.pending_ticks = ticks;
+        true
     }
 
     fn apply_update_event(&mut self, event: UpdateEvent) {
@@ -984,6 +1210,10 @@ impl Model {
     pub fn set_view(&mut self, view: View) {
         self.view = view;
         self.settings_message = None;
+        if view != View::Editor {
+            self.editor_source = None;
+            self.editor_sending = false;
+        }
         if view == View::Settings {
             self.draft = SettingsDraft::from_settings(&self.settings);
             self.refresh_ca_installed();
@@ -1060,6 +1290,471 @@ impl Model {
         }
     }
 
+    /// 打开当前选中记录的编辑器。
+    pub fn edit_selected(&mut self) {
+        match self.selected {
+            Some(id) => {
+                self.open_editor(EditorSource::Replay(id));
+            }
+            None => self.status.error = Some("没有选中的请求".to_string()),
+        }
+    }
+
+    pub fn edit_request(&mut self, id: RequestId) {
+        self.open_editor(EditorSource::Replay(id));
+    }
+
+    /// 打开编辑器；同一来源的草稿原样回来，否则从记录预填。
+    pub fn open_editor(&mut self, source: EditorSource) -> bool {
+        // 暂停请求在打开前已经结束：整页空态，不给出可提交的编辑态。
+        if let EditorSource::Intercept(id) = source
+            && self.status.running
+            && self.pending.iter().all(|snapshot| snapshot.id != id)
+        {
+            self.editor_source = Some(source);
+            self.editor_ended = true;
+            self.editor_sending = false;
+            self.status.error = None;
+            self.view = View::Editor;
+            return true;
+        }
+        self.editor_ended = false;
+        match self.draft_index(source) {
+            Some(index) => {
+                let entry = self.drafts.remove(index);
+                self.drafts.push(entry);
+            }
+            None => {
+                let Some(request) = self.capture(source) else {
+                    self.status.error = Some("请求已不在记录中".to_string());
+                    return false;
+                };
+                if self.drafts.len() >= DRAFT_CAPACITY {
+                    self.drafts.remove(0);
+                }
+                let draft = EditorDraft::from_edit(RequestEdit::from_request(&request));
+                self.drafts.push((source, draft));
+            }
+        }
+        self.editor_source = Some(source);
+        self.editor_sending = false;
+        self.status.error = None;
+        self.view = View::Editor;
+        true
+    }
+
+    pub fn close_editor(&mut self) {
+        if self.view != View::Editor {
+            return;
+        }
+        self.editor_source = None;
+        self.editor_ended = false;
+        self.editor_sending = false;
+        self.view = View::Traffic;
+    }
+
+    pub fn editor_source(&self) -> Option<EditorSource> {
+        self.editor_source
+    }
+
+    /// 打开时请求已结束。
+    pub fn editor_ended(&self) -> bool {
+        self.editor_ended
+    }
+
+    /// 暂停请求在编辑中被放行（超时、关闭开关或提交返回 false）。
+    pub fn editor_stale(&self) -> bool {
+        if self.editor_ended {
+            return false;
+        }
+        let Some(EditorSource::Intercept(id)) = self.editor_source else {
+            return false;
+        };
+        self.status.running && self.pending.iter().all(|snapshot| snapshot.id != id)
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// 最近暂停请求的剩余整秒，用于暂停条文案。
+    pub fn pending_seconds(&self) -> Option<u64> {
+        self.pending
+            .first()
+            .map(|snapshot| snapshot.remaining.as_secs())
+    }
+
+    /// 当前编辑的暂停请求在队列中的位置（从 1 开始）与队列长度。
+    pub fn pending_position(&self) -> Option<(usize, usize)> {
+        let EditorSource::Intercept(id) = self.editor_source? else {
+            return None;
+        };
+        let index = self.pending.iter().position(|snapshot| snapshot.id == id)?;
+        Some((index + 1, self.pending.len()))
+    }
+
+    /// 暂停条上的「查看」：打开最近暂停的一条，不改变用户所在的页面状态。
+    pub fn view_pending(&mut self) {
+        if let Some(snapshot) = self.pending.first() {
+            self.open_editor(EditorSource::Intercept(snapshot.id));
+        }
+    }
+
+    /// 队列里切到下一条暂停请求；每条草稿按来源保留。
+    pub fn next_pending(&mut self) {
+        if self.pending.len() < 2 {
+            return;
+        }
+        let current = match self.editor_source {
+            Some(EditorSource::Intercept(id)) => self.pending.iter().position(|s| s.id == id),
+            _ => None,
+        };
+        let index = current.map_or(0, |index| (index + 1) % self.pending.len());
+        let id = self.pending[index].id;
+        self.open_editor(EditorSource::Intercept(id));
+    }
+
+    pub fn editor_draft(&self) -> Option<&EditorDraft> {
+        let source = self.editor_source?;
+        self.draft_index(source).map(|index| &self.drafts[index].1)
+    }
+
+    /// 首部行数；行内取值走 `editor_draft`，避免输入时整页重建。
+    pub fn editor_header_count(&self) -> usize {
+        self.editor_draft().map_or(0, |draft| draft.headers.len())
+    }
+
+    fn editor_draft_mut(&mut self) -> Option<&mut EditorDraft> {
+        let source = self.editor_source?;
+        let index = self.draft_index(source)?;
+        Some(&mut self.drafts[index].1)
+    }
+
+    fn draft_index(&self, source: EditorSource) -> Option<usize> {
+        self.drafts.iter().position(|(saved, _)| *saved == source)
+    }
+
+    fn capture(&self, source: EditorSource) -> Option<CapturedRequest> {
+        match source {
+            EditorSource::Replay(id) => self.app.exchange(id).map(|e| e.request.clone()),
+            EditorSource::Intercept(id) => self
+                .engine
+                .as_ref()?
+                .pending_request(id)
+                .map(|request| (*request).clone()),
+        }
+    }
+
+    pub fn set_editor_tab(&mut self, tab: EditorTab) {
+        if let Some(draft) = self.editor_draft_mut() {
+            draft.tab = tab;
+        }
+    }
+
+    pub fn set_editor_method(&mut self, value: String) {
+        if let Some(draft) = self.editor_draft_mut() {
+            draft.method = value;
+        }
+    }
+
+    pub fn set_editor_url(&mut self, value: String) {
+        if let Some(draft) = self.editor_draft_mut() {
+            draft.url = value;
+        }
+    }
+
+    pub fn set_editor_header_name(&mut self, index: usize, value: String) {
+        if let Some((name, _)) = self
+            .editor_draft_mut()
+            .and_then(|draft| draft.headers.get_mut(index))
+        {
+            *name = value;
+        }
+    }
+
+    pub fn set_editor_header_value(&mut self, index: usize, value: String) {
+        if let Some((_, header_value)) = self
+            .editor_draft_mut()
+            .and_then(|draft| draft.headers.get_mut(index))
+        {
+            *header_value = value;
+        }
+    }
+
+    pub fn add_editor_header(&mut self) {
+        if let Some(draft) = self.editor_draft_mut() {
+            draft.headers.push((String::new(), String::new()));
+        }
+    }
+
+    pub fn remove_editor_header(&mut self, index: usize) {
+        if let Some(draft) = self.editor_draft_mut()
+            && index < draft.headers.len()
+        {
+            draft.headers.remove(index);
+        }
+    }
+
+    pub fn set_editor_body(&mut self, value: String) {
+        if let Some(draft) = self.editor_draft_mut()
+            && let DraftBody::Text(text) = &mut draft.body
+        {
+            *text = value;
+        }
+    }
+
+    pub fn set_editor_allow_incomplete(&mut self, value: bool) {
+        if let Some(draft) = self.editor_draft_mut() {
+            draft.allow_incomplete = value;
+        }
+    }
+
+    pub fn editor_respond_open(&self) -> bool {
+        self.editor_draft().is_some_and(|draft| draft.respond_open)
+    }
+
+    pub fn set_editor_respond_open(&mut self, open: bool) {
+        if let Some(draft) = self.editor_draft_mut() {
+            draft.respond_open = open;
+        }
+    }
+
+    pub fn editor_respond_status(&self) -> String {
+        self.editor_draft()
+            .map(|draft| draft.respond_status.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_editor_respond_status(&mut self, value: String) {
+        if let Some(draft) = self.editor_draft_mut() {
+            draft.respond_status = value;
+        }
+    }
+
+    pub fn editor_respond_status_valid(&self) -> bool {
+        self.editor_draft()
+            .and_then(|draft| draft.respond_status.trim().parse::<u16>().ok())
+            .is_some_and(|status| (100..=599).contains(&status))
+    }
+
+    pub fn editor_respond_header_count(&self) -> usize {
+        self.editor_draft()
+            .map_or(0, |draft| draft.respond_headers.len())
+    }
+
+    pub fn set_editor_respond_header_name(&mut self, index: usize, value: String) {
+        if let Some((name, _)) = self
+            .editor_draft_mut()
+            .and_then(|draft| draft.respond_headers.get_mut(index))
+        {
+            *name = value;
+        }
+    }
+
+    pub fn set_editor_respond_header_value(&mut self, index: usize, value: String) {
+        if let Some((_, header_value)) = self
+            .editor_draft_mut()
+            .and_then(|draft| draft.respond_headers.get_mut(index))
+        {
+            *header_value = value;
+        }
+    }
+
+    pub fn add_editor_respond_header(&mut self) {
+        if let Some(draft) = self.editor_draft_mut() {
+            draft.respond_headers.push((String::new(), String::new()));
+        }
+    }
+
+    pub fn remove_editor_respond_header(&mut self, index: usize) {
+        if let Some(draft) = self.editor_draft_mut()
+            && index < draft.respond_headers.len()
+        {
+            draft.respond_headers.remove(index);
+        }
+    }
+
+    pub fn set_editor_respond_body(&mut self, value: String) {
+        if let Some(draft) = self.editor_draft_mut() {
+            draft.respond_body = value;
+        }
+    }
+
+    /// 主按钮的可用条件：直接返回只看状态码，放行沿用请求的检查。
+    pub fn editor_can_submit(&self) -> bool {
+        if self.editor_ended() || self.editor_stale() {
+            return false;
+        }
+        if self.editor_respond_open() {
+            self.view == View::Editor
+                && !self.editor_sending
+                && self.status.running
+                && self.editor_respond_status_valid()
+        } else {
+            self.editor_can_send()
+        }
+    }
+
+    /// URL 可解析、body 完整或已允许、引擎在跑，才能发送。
+    pub fn editor_can_send(&self) -> bool {
+        if self.view != View::Editor
+            || self.editor_sending
+            || !self.status.running
+            || self.editor_ended()
+            || self.editor_stale()
+        {
+            return false;
+        }
+        let Some(draft) = self.editor_draft() else {
+            return false;
+        };
+        (!draft.incomplete() || draft.allow_incomplete) && url::Url::parse(draft.url.trim()).is_ok()
+    }
+
+    /// 按来源发送草稿：历史记录进重放，断点请求直接放行。
+    pub fn send_editor(&mut self) {
+        if self.view != View::Editor || self.editor_sending {
+            return;
+        }
+        let Some(source) = self.editor_source else {
+            return;
+        };
+        if self.editor_ended() {
+            return;
+        }
+        if self.editor_stale() {
+            self.status.error = Some("已超时，原请求已转发".to_string());
+            return;
+        }
+        let Some(draft) = self.editor_draft() else {
+            return;
+        };
+        if !self.status.running {
+            self.status.error = Some("代理未运行，无法发送".to_string());
+            return;
+        }
+        match source {
+            EditorSource::Replay(_) => {
+                let edit = match draft.validated_edit() {
+                    Ok(edit) => edit,
+                    Err(message) => {
+                        self.status.error = Some(message.to_string());
+                        return;
+                    }
+                };
+                match self.replay(edit, source) {
+                    Ok(()) => {
+                        self.editor_sending = true;
+                        self.status.error = None;
+                    }
+                    Err(message) => self.status.error = Some(format!("发送失败：{message}")),
+                }
+            }
+            EditorSource::Intercept(id) => {
+                let decision = if draft.respond_open {
+                    let Some(status) = draft
+                        .respond_status
+                        .trim()
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|status| (100..=599).contains(status))
+                    else {
+                        self.status.error = Some("状态码需在 100-599 之间".to_string());
+                        return;
+                    };
+                    let mut headers: Vec<(String, String)> = draft
+                        .respond_headers
+                        .iter()
+                        .filter(|(name, _)| !name.trim().is_empty())
+                        .map(|(name, value)| (name.trim().to_string(), value.clone()))
+                        .collect();
+                    if headers.is_empty() {
+                        headers.push((
+                            "content-type".to_string(),
+                            "application/json; charset=utf-8".to_string(),
+                        ));
+                    }
+                    InterceptDecision::Respond {
+                        status,
+                        headers,
+                        body: draft.respond_body.clone().into_bytes(),
+                    }
+                } else {
+                    match draft.validated_edit() {
+                        Ok(edit) => InterceptDecision::Continue(edit),
+                        Err(message) => {
+                            self.status.error = Some(message.to_string());
+                            return;
+                        }
+                    }
+                };
+                self.resolve_decision(id, decision);
+            }
+        }
+    }
+
+    /// 中止暂停中的请求：不连上游，返回 502。
+    pub fn abort_editor(&mut self) {
+        if self.view != View::Editor || self.editor_sending {
+            return;
+        }
+        let Some(EditorSource::Intercept(id)) = self.editor_source else {
+            return;
+        };
+        if self.editor_ended() {
+            return;
+        }
+        if self.editor_stale() {
+            self.status.error = Some("已超时，原请求已转发".to_string());
+            return;
+        }
+        if !self.status.running {
+            self.status.error = Some("代理未运行，无法中止".to_string());
+            return;
+        }
+        self.resolve_decision(id, InterceptDecision::Abort);
+    }
+
+    /// 提交决定并回到列表；失败的 id 说明它已超时或被别的路径放行。
+    fn resolve_decision(&mut self, id: RequestId, decision: InterceptDecision) {
+        let Some(engine) = self.engine.clone() else {
+            self.status.error = Some("发送失败：引擎未启动".to_string());
+            return;
+        };
+        if engine.resolve_intercept(id, decision) {
+            self.editor_source = None;
+            self.editor_sending = false;
+            if self.view == View::Editor {
+                self.view = View::Traffic;
+            }
+            self.pending_replay = Some(id);
+            self.status.error = None;
+        } else {
+            // 本地队列立刻摘掉，编辑页转到只读，不用等下一轮轮询。
+            self.pending.retain(|snapshot| snapshot.id != id);
+            self.pending_ticks
+                .retain(|(pending_id, _)| *pending_id != id);
+        }
+    }
+
+    /// 在引擎 runtime 上发起重放，不阻塞 UI 线程。
+    pub fn replay(&mut self, edit: RequestEdit, source: EditorSource) -> Result<(), String> {
+        let Some(engine) = self.engine.clone() else {
+            return Err("引擎未启动".to_string());
+        };
+        let Some(runtime) = self.runtime.as_ref() else {
+            return Err("引擎未启动".to_string());
+        };
+        let outcomes = self.replay_outcomes.clone();
+        runtime.spawn(async move {
+            let outcome = engine.replay(edit).await.map_err(|err| err.to_string());
+            if let Ok(mut list) = outcomes.lock() {
+                list.push((source, outcome));
+            }
+        });
+        Ok(())
+    }
+
     pub fn toggle_engine(&mut self) {
         if self.engine.is_some() && !self.status.failed {
             self.stop_engine();
@@ -1096,6 +1791,11 @@ impl Model {
                 return;
             }
         };
+        engine.set_intercept(
+            self.settings.intercept_enabled,
+            vec![self.intercept_filter_applied.clone()],
+            proxy_engine::DEFAULT_TIMEOUT,
+        );
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1314,6 +2014,53 @@ impl Model {
         self.refresh();
     }
 
+    /// 工具栏断点开关：运行时控制，立即生效，不重启引擎。
+    pub fn set_intercept_enabled(&mut self, enabled: bool) {
+        self.settings.intercept_enabled = enabled;
+        let released = self.push_intercept();
+        if !enabled {
+            // 引擎已按原请求放行；本地队列立即清空，暂停条与编辑页同步。
+            self.pending.clear();
+            self.pending_ticks.clear();
+        }
+        match self.settings.save(&default_settings_path()) {
+            Err(error) => self.notice = Some(format!("保存断点开关失败：{error}")),
+            Ok(()) if released > 0 => {
+                self.notice = Some(format!("已放行 {released} 条暂停请求"));
+            }
+            Ok(()) => {}
+        }
+    }
+
+    pub fn toggle_intercept(&mut self) {
+        self.set_intercept_enabled(!self.settings.intercept_enabled);
+    }
+
+    /// 过滤器编辑不立即生效，点「应用过滤器」才推给引擎。
+    pub fn update_intercept_filter(&mut self, update: impl FnOnce(&mut InterceptFilter)) {
+        update(&mut self.settings.intercept_filter);
+    }
+
+    pub fn apply_intercept_filter(&mut self) {
+        self.intercept_filter_applied = self.settings.intercept_filter.clone();
+        self.push_intercept();
+        self.settings_message = Some(match self.settings.save(&default_settings_path()) {
+            Ok(()) => (true, "断点过滤器已保存并应用".to_string()),
+            Err(error) => (false, format!("保存过滤器失败：{error}")),
+        });
+    }
+
+    /// 推给引擎，返回本次关闭放行的暂停条数。
+    fn push_intercept(&self) -> usize {
+        self.engine.as_ref().map_or(0, |engine| {
+            engine.set_intercept(
+                self.settings.intercept_enabled,
+                vec![self.intercept_filter_applied.clone()],
+                proxy_engine::DEFAULT_TIMEOUT,
+            )
+        })
+    }
+
     pub fn clear_notice(&mut self) {
         self.notice = None;
     }
@@ -1410,12 +2157,13 @@ fn body_note(mut text: String, truncated: bool, complete: bool) -> String {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use common::types::{CapturedRequest, CapturedResponse, Header, Scheme};
+    use common::types::{CapturedRequest, CapturedResponse, Header, Origin, Scheme};
     use uuid::Uuid;
 
     fn request(host: &str, method: &str, agent: &str) -> CapturedRequest {
         CapturedRequest {
             id: Uuid::new_v4(),
+            origin: Origin::Live,
             scheme: Scheme::Https,
             method: method.into(),
             url: format!("https://{host}/"),
@@ -1661,5 +2409,309 @@ mod tests {
         assert_ne!(model.rows[0].summary.id, first);
         model.toggle_sort();
         assert_eq!(model.rows[0].summary.id, first);
+    }
+
+    fn seed(model: &mut Model, count: usize) -> Vec<RequestId> {
+        let mut ids = Vec::new();
+        for index in 0..count {
+            let request = request(&format!("host{index}.example.com"), "POST", "curl/8.7.1");
+            ids.push(request.id);
+            model.apply_event(EngineEvent::RequestCompleted {
+                exchange: exchange(request, 200),
+            });
+        }
+        model.refresh();
+        ids
+    }
+
+    #[test]
+    fn editor_prefills_and_round_trips_edits() {
+        let mut model = Model::with_store(Settings::default(), None);
+        let id = seed(&mut model, 1)[0];
+        assert!(model.open_editor(EditorSource::Replay(id)));
+        assert_eq!(model.view, View::Editor);
+        assert_eq!(model.editor_draft().unwrap().method, "POST");
+        assert_eq!(model.editor_draft().unwrap().headers.len(), 1);
+
+        model.set_editor_method(" put ".into());
+        model.set_editor_url("https://api.example.com/x?a=1".into());
+        model.add_editor_header();
+        model.set_editor_header_name(1, "  ".into());
+        model.set_editor_body("hello".into());
+        model.close_editor();
+        assert_eq!(model.view, View::Traffic);
+
+        assert!(model.open_editor(EditorSource::Replay(id)));
+        let edit = model.editor_draft().unwrap().to_edit();
+        assert_eq!(edit.method, "PUT");
+        assert_eq!(edit.url, "https://api.example.com/x?a=1");
+        assert_eq!(edit.headers.len(), 1, "空首部名被丢弃");
+        assert_eq!(edit.body, b"hello");
+    }
+
+    #[test]
+    fn editor_keeps_32_drafts_and_evicts_oldest() {
+        let mut model = Model::with_store(Settings::default(), None);
+        let ids = seed(&mut model, 33);
+        for id in &ids {
+            assert!(model.open_editor(EditorSource::Replay(*id)));
+        }
+        assert_eq!(model.drafts.len(), DRAFT_CAPACITY);
+        assert_eq!(
+            model.drafts.first().map(|(source, _)| *source),
+            Some(EditorSource::Replay(ids[1])),
+            "最旧草稿被淘汰"
+        );
+        assert!(
+            model
+                .drafts
+                .iter()
+                .any(|(source, _)| *source == EditorSource::Replay(ids[32]))
+        );
+    }
+
+    #[test]
+    fn editor_send_needs_running_engine_complete_body_and_valid_url() {
+        let mut model = Model::with_store(Settings::default(), None);
+        let mut incomplete = request("api.example.com", "POST", "curl/8.7.1");
+        incomplete.body_complete = false;
+        let id = incomplete.id;
+        model.apply_event(EngineEvent::RequestCompleted {
+            exchange: exchange(incomplete, 200),
+        });
+        model.refresh();
+        assert!(model.open_editor(EditorSource::Replay(id)));
+
+        assert!(!model.editor_can_send(), "引擎未运行不能发送");
+        model.status.running = true;
+        assert!(!model.editor_can_send(), "未勾选「仍然发送」");
+        model.set_editor_allow_incomplete(true);
+        assert!(model.editor_can_send());
+        model.set_editor_url("not a url".into());
+        assert!(!model.editor_can_send());
+    }
+
+    #[test]
+    fn editor_respond_needs_valid_status_and_running_engine() {
+        let mut model = Model::with_store(Settings::default(), None);
+        let id = seed(&mut model, 1)[0];
+        assert!(model.open_editor(EditorSource::Replay(id)));
+        model.set_editor_respond_open(true);
+        model.status.running = true;
+        assert!(model.editor_can_submit(), "默认 200 可提交");
+        model.set_editor_respond_status("99".into());
+        assert!(!model.editor_respond_status_valid());
+        assert!(!model.editor_can_submit());
+        model.set_editor_respond_status("204".into());
+        assert!(model.editor_can_submit());
+        model.status.running = false;
+        assert!(!model.editor_can_submit(), "引擎未运行不能提交");
+    }
+
+    #[test]
+    fn editor_rejects_unknown_request() {
+        let mut model = Model::with_store(Settings::default(), None);
+        assert!(!model.open_editor(EditorSource::Replay(Uuid::new_v4())));
+        assert_eq!(model.view, View::Traffic);
+        assert!(model.status.error.is_some());
+    }
+
+    /// U11：打开时暂停请求已经结束，整页空态，不给出可提交的编辑态。
+    #[test]
+    fn intercept_opened_after_end_shows_empty_editor() {
+        let mut model = Model::with_store(Settings::default(), None);
+        model.status.running = true;
+        let id = Uuid::new_v4();
+        assert!(model.open_editor(EditorSource::Intercept(id)));
+        assert_eq!(model.view, View::Editor);
+        assert!(model.editor_ended());
+        assert!(!model.editor_stale(), "结束不是超时");
+        assert!(model.editor_draft().is_none(), "不进入编辑态");
+        assert!(!model.editor_can_submit());
+        assert!(!model.editor_can_send());
+        model.send_editor();
+        assert_eq!(model.view, View::Editor);
+        assert!(model.status.error.is_none());
+
+        model.close_editor();
+        assert_eq!(model.view, View::Traffic);
+        assert!(!model.editor_ended());
+    }
+
+    /// U12：编辑中被放行（超时、关闭开关或提交返回 false）后只读。
+    #[test]
+    fn intercept_editor_goes_read_only_once_released() {
+        let mut model = Model::with_store(Settings::default(), None);
+        let request = request("api.example.com", "POST", "curl/8.7.1");
+        let id = request.id;
+        let draft = EditorDraft::from_edit(RequestEdit::from_request(&request));
+        model.drafts.push((EditorSource::Intercept(id), draft));
+        model.editor_source = Some(EditorSource::Intercept(id));
+        model.view = View::Editor;
+        model.status.running = true;
+        model.pending.push(PendingSnapshot {
+            id,
+            summary: request.summary(),
+            remaining: Duration::from_secs(5),
+        });
+        assert!(!model.editor_stale());
+        assert!(model.editor_can_submit());
+
+        model.pending.clear();
+        assert!(model.editor_stale());
+        assert!(!model.editor_can_submit());
+        model.send_editor();
+        assert_eq!(model.view, View::Editor);
+        assert_eq!(model.status.error.as_deref(), Some("已超时，原请求已转发"));
+        model.status.error = None;
+        model.abort_editor();
+        assert_eq!(model.status.error.as_deref(), Some("已超时，原请求已转发"));
+        assert_eq!(model.view, View::Editor, "超时后留在编辑页只读");
+    }
+
+    /// U12 的另一条路径：提交时引擎返回 false，本地队列立即摘掉并转只读。
+    #[test]
+    fn intercept_resolve_failure_flips_editor_to_stale() {
+        let dir = std::env::temp_dir().join(format!(
+            "packet-sniffer-ui-intercept-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings {
+            ca_dir: dir,
+            ..Settings::default()
+        };
+        let engine = Arc::new(ProxyEngine::new(settings.engine_config()).expect("引擎可创建"));
+        let mut model = Model::with_store(settings, None);
+        model.engine = Some(engine);
+
+        let request = request("api.example.com", "POST", "curl/8.7.1");
+        let id = request.id;
+        let draft = EditorDraft::from_edit(RequestEdit::from_request(&request));
+        model.drafts.push((EditorSource::Intercept(id), draft));
+        model.editor_source = Some(EditorSource::Intercept(id));
+        model.view = View::Editor;
+        model.status.running = true;
+        model.pending.push(PendingSnapshot {
+            id,
+            summary: request.summary(),
+            remaining: Duration::from_secs(5),
+        });
+        assert!(model.editor_can_submit());
+
+        // 引擎里没有这条 pending，提交返回 false。
+        model.resolve_decision(id, InterceptDecision::Abort);
+        assert_eq!(model.view, View::Editor, "提交失败留在编辑页");
+        assert!(model.pending.is_empty(), "本地队列立即摘掉");
+        assert!(model.editor_stale());
+        assert!(!model.editor_can_submit());
+        assert!(model.status.error.is_none());
+    }
+
+    /// U13：发送失败保留草稿与编辑页，等用户改完再发。
+    #[test]
+    fn replay_failure_keeps_editor_and_draft() {
+        let mut model = Model::with_store(Settings::default(), None);
+        let id = seed(&mut model, 1)[0];
+        assert!(model.open_editor(EditorSource::Replay(id)));
+        model.status.running = true;
+        model.set_editor_url("https://edited.example.com/x".into());
+        assert!(model.editor_can_submit());
+
+        model.send_editor();
+        assert_eq!(model.view, View::Editor);
+        assert!(!model.editor_sending);
+        assert_eq!(
+            model.editor_draft().unwrap().url,
+            "https://edited.example.com/x"
+        );
+        assert!(
+            model
+                .status
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("发送失败"))
+        );
+    }
+
+    /// U14：轮询不抢焦点，也不覆盖正在编辑的草稿。
+    #[test]
+    fn polling_keeps_focus_and_draft() {
+        let mut model = Model::with_store(Settings::default(), None);
+        let id = seed(&mut model, 1)[0];
+        model.select(id);
+        assert!(model.open_editor(EditorSource::Replay(id)));
+        model.set_editor_url("https://edited.example.com/x".into());
+
+        model.poll();
+        model.poll();
+        assert_eq!(model.view, View::Editor);
+        assert_eq!(model.editor_source(), Some(EditorSource::Replay(id)));
+        assert_eq!(model.selected, Some(id));
+        assert_eq!(
+            model.editor_draft().unwrap().url,
+            "https://edited.example.com/x"
+        );
+    }
+
+    // Value: protects=pause-bar order and queue position (newest first, wrapping); fails_when=pending_position/next_pending disagree with the sorted queue or fail to wrap; why_new=no existing test drives pending navigation; seam=none; no_claim=refresh_pending polling against a live engine is not exercised.
+    #[test]
+    fn pending_queue_navigates_newest_first_and_wraps() {
+        let mut model = Model::with_store(Settings::default(), None);
+        let mut pending = Vec::new();
+        for (index, remaining) in [(0u64, 10u64), (1, 9), (2, 8)] {
+            let request = request(&format!("host{index}.example.com"), "GET", "curl/8.7.1");
+            let id = request.id;
+            model.drafts.push((
+                EditorSource::Intercept(id),
+                EditorDraft::from_edit(RequestEdit::from_request(&request)),
+            ));
+            pending.push(PendingSnapshot {
+                id,
+                summary: request.summary(),
+                remaining: Duration::from_secs(remaining),
+            });
+        }
+        // refresh_pending 按 Reverse(remaining) 排序，最近暂停的排在最前。
+        model.pending = pending;
+        model.status.running = true;
+
+        model.view_pending();
+        assert_eq!(
+            model.editor_source(),
+            Some(EditorSource::Intercept(model.pending[0].id))
+        );
+        assert_eq!(model.pending_count(), 3);
+        assert_eq!(model.pending_seconds(), Some(10));
+        assert_eq!(model.pending_position(), Some((1, 3)));
+
+        model.next_pending();
+        assert_eq!(model.pending_position(), Some((2, 3)));
+        model.next_pending();
+        assert_eq!(model.pending_position(), Some((3, 3)));
+        model.next_pending();
+        assert_eq!(model.pending_position(), Some((1, 3)), "末条回到首条");
+    }
+
+    // Value: protects=non-UTF8 bodies survive the editor round-trip byte-for-byte; fails_when=from_bytes lossy-converts or to_edit changes the bytes; why_new=the editor round-trip test only uses UTF-8 text; seam=none; no_claim=the replayed request is never sent to an upstream.
+    #[test]
+    fn editor_preserves_binary_body_bytes() {
+        let mut model = Model::with_store(Settings::default(), None);
+        let mut binary = request("api.example.com", "POST", "curl/8.7.1");
+        binary.body = vec![0xff, 0x00, 0x80, b'a'];
+        let id = binary.id;
+        model.apply_event(EngineEvent::RequestCompleted {
+            exchange: exchange(binary, 200),
+        });
+        model.refresh();
+
+        assert!(model.open_editor(EditorSource::Replay(id)));
+        let draft = model.editor_draft().unwrap();
+        assert!(
+            matches!(draft.body, DraftBody::Binary(_)),
+            "非 UTF-8 正文不能当文本编辑"
+        );
+        assert!(draft.body.text().is_none());
+        assert_eq!(draft.to_edit().body, vec![0xff, 0x00, 0x80, b'a']);
     }
 }
