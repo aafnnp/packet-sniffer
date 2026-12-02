@@ -57,6 +57,7 @@ pub fn settings_page(ctx: Ctx) -> impl IntoElement {
                         .w(px(620.0))
                         .gap(px(14.0))
                         .child(proxy_section(ctx))
+                        .child(intercept_section(ctx))
                         .child(appearance_section(ctx))
                         .child(cert_section(ctx))
                         .child(update_section(ctx))
@@ -160,6 +161,84 @@ fn proxy_section(ctx: Ctx) -> impl IntoElement {
                 })
             },
         ))
+}
+
+fn intercept_section(ctx: Ctx) -> impl IntoElement {
+    let apply = { move || ctx.act(|m| m.apply_intercept_filter()) };
+    card()
+        .child(section_heading(
+            "断点",
+            "开关在工具栏。三个条件同时满足才暂停；留空表示不限制。",
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(filter_field(
+                    ctx,
+                    92.0,
+                    "方法，如 POST",
+                    |m| {
+                        m.settings
+                            .intercept_filter
+                            .method
+                            .clone()
+                            .unwrap_or_default()
+                    },
+                    |filter, value| {
+                        filter.method = if value.trim().is_empty() {
+                            None
+                        } else {
+                            Some(value.trim().to_uppercase())
+                        }
+                    },
+                ))
+                .child(filter_field(
+                    ctx,
+                    240.0,
+                    "URL 包含…",
+                    |m| m.settings.intercept_filter.url_contains.clone(),
+                    |filter, value| filter.url_contains = value,
+                ))
+                .child(filter_field(
+                    ctx,
+                    180.0,
+                    "域名后缀，如 example.com",
+                    |m| m.settings.intercept_filter.host_suffix.clone(),
+                    |filter, value| filter.host_suffix = value,
+                ))
+                .child(view().flex_1())
+                .child(subtle_button("应用过滤器", apply)),
+        )
+}
+
+fn filter_field(
+    ctx: Ctx,
+    width: f32,
+    placeholder: &'static str,
+    read: fn(&crate::model::Model) -> String,
+    write: fn(&mut proxy_engine::InterceptFilter, String),
+) -> impl IntoElement {
+    let ctx_value = ctx;
+    let ctx_change = ctx;
+    input()
+        .w(px(width))
+        .h(px(26.0))
+        .px(px(7.0))
+        .rounded(px(radius::CONTROL))
+        .bg(colors::RAISED)
+        .border_1()
+        .border_color(colors::BORDER)
+        .text_size(px(11.0))
+        .text_color(colors::TEXT)
+        .placeholder(placeholder)
+        .placeholder_color(color(colors::FAINT))
+        .value(move || ctx_value.read(read))
+        .on_change(move |value: &str| {
+            let value = value.to_string();
+            ctx_change.act(|m| m.update_intercept_filter(|filter| write(filter, value.clone())));
+        })
 }
 
 fn appearance_section(ctx: Ctx) -> impl IntoElement {

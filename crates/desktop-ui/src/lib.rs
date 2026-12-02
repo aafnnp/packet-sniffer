@@ -19,7 +19,8 @@ use nsh_core::{geometry::px, prelude::*};
 
 use crate::model::{Model, View};
 use crate::theme::colors;
-use crate::ui::chrome::{error_banner, notice_banner, sidebar, status_bar, toolbar};
+use crate::ui::chrome::{error_banner, notice_banner, pause_bar, sidebar, status_bar, toolbar};
+use crate::ui::editor::editor_page;
 use crate::ui::inspector::inspector;
 use crate::ui::rules::rules_page;
 use crate::ui::settings::settings_page;
@@ -58,6 +59,10 @@ pub fn App() -> impl IntoElement {
     on_key("mod+,", move |_| {
         key_settings.act(|m| m.set_view(View::Settings))
     });
+    let key_send = ctx;
+    on_key("mod+enter", move |_| key_send.act(|m| m.send_editor()));
+    let key_close = ctx;
+    on_key("escape", move |_| key_close.act(|m| m.close_editor()));
 
     view()
         .flex_1()
@@ -66,6 +71,7 @@ pub fn App() -> impl IntoElement {
         .flex_col()
         .bg(colors::WINDOW)
         .child(toolbar(ctx))
+        .child(pause_bar(ctx))
         .child(error_banner(ctx))
         .child(notice_banner(ctx))
         .child(
@@ -74,10 +80,16 @@ pub fn App() -> impl IntoElement {
             })
             .otherwise(move || {
                 when(
-                    move || ctx.read(|m| m.view == View::Rules),
-                    move || rules_page(ctx),
+                    move || ctx.read(|m| m.view == View::Editor),
+                    move || editor_page(ctx),
                 )
-                .otherwise(move || traffic(ctx))
+                .otherwise(move || {
+                    when(
+                        move || ctx.read(|m| m.view == View::Rules),
+                        move || rules_page(ctx),
+                    )
+                    .otherwise(move || traffic(ctx))
+                })
             }),
         )
         .child(status_bar(ctx))

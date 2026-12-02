@@ -373,6 +373,7 @@ mod tests {
     fn curl_command_quotes_headers_and_body() {
         let request = CapturedRequest {
             id: uuid::Uuid::new_v4(),
+            origin: common::types::Origin::Live,
             scheme: common::types::Scheme::Https,
             method: "POST".into(),
             url: "https://example.com/api?q=1".into(),
@@ -400,6 +401,7 @@ mod tests {
     fn clients_are_named_from_the_user_agent() {
         let request = |agent: &str| CapturedRequest {
             id: uuid::Uuid::new_v4(),
+            origin: common::types::Origin::Live,
             scheme: common::types::Scheme::Http,
             method: "GET".into(),
             url: "http://example.com/".into(),

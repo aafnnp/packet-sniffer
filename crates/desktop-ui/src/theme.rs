@@ -80,7 +80,13 @@ pub mod size {
     pub const STATUS_BAR: f32 = 30.0;
 }
 
+/// 等宽字体：用各平台自带的字体名，缺字体时退回系统等宽。
+#[cfg(target_os = "macos")]
 pub const MONO: &str = "SF Mono";
+#[cfg(target_os = "windows")]
+pub const MONO: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const MONO: &str = "monospace";
 
 /// 高亮标记的颜色；`None` 表示没有标记。
 pub fn highlight_color(highlight: Highlight) -> Option<AdaptiveColor> {
