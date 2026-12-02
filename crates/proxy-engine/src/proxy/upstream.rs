@@ -337,11 +337,7 @@ pub(crate) async fn replay(ctx: &ProxyContext, edit: RequestEdit) -> Result<Requ
             .map_err(|err| EngineError::Other(format!("无效的首部值 {}：{err}", header.value)))?;
     }
 
-    let uri: http::Uri = edit
-        .url
-        .parse()
-        .map_err(|err| EngineError::Other(format!("无效的 URL {}：{err}", edit.url)))?;
-    let target = http1::resolve_target(&uri, &http::HeaderMap::new(), Scheme::Http, None)?;
+    let target = http1::resolve_edited_url(&edit.url).map_err(EngineError::Other)?;
 
     let limit = ctx.config.max_body_bytes;
     let (recorded_body, body_truncated) = if edit.body.len() > limit {

@@ -18,6 +18,7 @@ use desktop::app::{App, EngineStatus};
 use desktop::bridge::EventBridge;
 use desktop::state::{Settings, Theme as AppearanceSetting, default_settings_path};
 use desktop::storage::{Annotation, Highlight, HistoryStore, default_history_path};
+use proxy_engine::protocol::http1::resolve_edited_url;
 use proxy_engine::{InterceptFilter, PendingSnapshot, ProxyEngine};
 
 use crate::format;
@@ -142,7 +143,7 @@ impl EditorDraft {
         if self.incomplete() && !self.allow_incomplete {
             return Err("请求体不完整，勾选「仍然发送」后才能发送");
         }
-        if url::Url::parse(self.url.trim()).is_err() {
+        if resolve_edited_url(self.url.trim()).is_err() {
             return Err("URL 无效");
         }
         Ok(self.to_edit())
@@ -435,8 +436,9 @@ pub struct Model {
     pending: Vec<PendingSnapshot>,
     /// 轮询缓存：id 集合与整秒剩余时间不变就不重绘。
     pending_ticks: Vec<(RequestId, u64)>,
-    /// 已推给引擎的过滤器；设置页里的 `intercept_filter` 只是草稿。
+    /// 已推给引擎的过滤器；设置页编辑的草稿只有点「应用」才会复制到这里并保存。
     intercept_filter_applied: InterceptFilter,
+    intercept_filter_draft: InterceptFilter,
     started: bool,
 }
 
@@ -498,7 +500,8 @@ impl Model {
         }
         let history_count = store.as_ref().map_or(0, HistoryStore::count);
         let draft = SettingsDraft::from_settings(&settings);
-        let intercept_filter_applied = settings.intercept_filter.clone();
+        let intercept_filter_draft = settings.intercept_filter.clone();
+        let intercept_filter_applied = intercept_filter_draft.clone();
         let mut model = Self {
             app,
             settings,
@@ -547,6 +550,7 @@ impl Model {
             pending: Vec::new(),
             pending_ticks: Vec::new(),
             intercept_filter_applied,
+            intercept_filter_draft,
             started: false,
         };
         for summary in model.app.requests.iter() {
@@ -1534,7 +1538,7 @@ impl Model {
     pub fn editor_respond_status_valid(&self) -> bool {
         self.editor_draft()
             .and_then(|draft| draft.respond_status.trim().parse::<u16>().ok())
-            .is_some_and(|status| (100..=599).contains(&status))
+            .is_some_and(|status| (200..=599).contains(&status))
     }
 
     pub fn editor_respond_header_count(&self) -> usize {
@@ -1608,7 +1612,8 @@ impl Model {
         let Some(draft) = self.editor_draft() else {
             return false;
         };
-        (!draft.incomplete() || draft.allow_incomplete) && url::Url::parse(draft.url.trim()).is_ok()
+        (!draft.incomplete() || draft.allow_incomplete)
+            && resolve_edited_url(draft.url.trim()).is_ok()
     }
 
     /// 按来源发送草稿：历史记录进重放，断点请求直接放行。
@@ -1657,9 +1662,9 @@ impl Model {
                         .trim()
                         .parse::<u16>()
                         .ok()
-                        .filter(|status| (100..=599).contains(status))
+                        .filter(|status| (200..=599).contains(status))
                     else {
-                        self.status.error = Some("状态码需在 100-599 之间".to_string());
+                        self.status.error = Some("状态码需在 200-599 之间".to_string());
                         return;
                     };
                     let mut headers: Vec<(String, String)> = draft
@@ -1852,6 +1857,8 @@ impl Model {
             let _ = system_bridge::proxy::clear();
         }
         self.app.last_error = None;
+        self.editor_sending = false;
+        self.pending_replay = None;
         self.app.handle_event(EngineEvent::Stopped);
         self.status.label = "已停止".to_string();
         self.status.running = false;
@@ -2036,13 +2043,18 @@ impl Model {
         self.set_intercept_enabled(!self.settings.intercept_enabled);
     }
 
-    /// 过滤器编辑不立即生效，点「应用过滤器」才推给引擎。
+    pub(crate) fn intercept_filter_draft(&self) -> &InterceptFilter {
+        &self.intercept_filter_draft
+    }
+
+    /// 过滤器编辑只改草稿；点「应用过滤器」才写回设置并推给引擎。
     pub fn update_intercept_filter(&mut self, update: impl FnOnce(&mut InterceptFilter)) {
-        update(&mut self.settings.intercept_filter);
+        update(&mut self.intercept_filter_draft);
     }
 
     pub fn apply_intercept_filter(&mut self) {
-        self.intercept_filter_applied = self.settings.intercept_filter.clone();
+        self.settings.intercept_filter = self.intercept_filter_draft.clone();
+        self.intercept_filter_applied = self.intercept_filter_draft.clone();
         self.push_intercept();
         self.settings_message = Some(match self.settings.save(&default_settings_path()) {
             Ok(()) => (true, "断点过滤器已保存并应用".to_string()),

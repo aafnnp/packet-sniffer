@@ -180,8 +180,7 @@ fn intercept_section(ctx: Ctx) -> impl IntoElement {
                     92.0,
                     "方法，如 POST",
                     |m| {
-                        m.settings
-                            .intercept_filter
+                        m.intercept_filter_draft()
                             .method
                             .clone()
                             .unwrap_or_default()
@@ -198,14 +197,14 @@ fn intercept_section(ctx: Ctx) -> impl IntoElement {
                     ctx,
                     240.0,
                     "URL 包含…",
-                    |m| m.settings.intercept_filter.url_contains.clone(),
+                    |m| m.intercept_filter_draft().url_contains.clone(),
                     |filter, value| filter.url_contains = value,
                 ))
                 .child(filter_field(
                     ctx,
                     180.0,
                     "域名后缀，如 example.com",
-                    |m| m.settings.intercept_filter.host_suffix.clone(),
+                    |m| m.intercept_filter_draft().host_suffix.clone(),
                     |filter, value| filter.host_suffix = value,
                 ))
                 .child(view().flex_1())

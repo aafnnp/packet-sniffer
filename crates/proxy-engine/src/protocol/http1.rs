@@ -96,6 +96,15 @@ pub fn resolve_target(
     })
 }
 
+/// 校验编辑后的 URL 并返回转发目标；界面门禁与引擎共用，避免两套规则。
+pub fn resolve_edited_url(url: &str) -> Result<RequestTarget, String> {
+    let uri: Uri = url
+        .parse()
+        .map_err(|err| format!("无效的 URL {url}：{err}"))?;
+    resolve_target(&uri, &HeaderMap::new(), Scheme::Http, None)
+        .map_err(|err| format!("无效的 URL {url}：{err}"))
+}
+
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -203,6 +212,17 @@ mod tests {
         assert_eq!(target.port, 8080);
         assert_eq!(target.path, "/a?b=1");
         assert_eq!(target.url, "http://example.com:8080/a?b=1");
+    }
+
+    #[test]
+    fn edited_url_uses_the_same_gate_as_the_engine() {
+        assert_eq!(
+            resolve_edited_url("https://example.com/a").unwrap().url,
+            "https://example.com/a"
+        );
+        assert!(resolve_edited_url("https://example.com/a b").is_err());
+        assert!(resolve_edited_url("not a url").is_err());
+        assert!(resolve_edited_url("").is_err());
     }
 
     #[test]

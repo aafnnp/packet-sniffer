@@ -957,7 +957,7 @@ fn hint(ctx: Ctx) -> impl IntoElement {
             } else if m.editor_respond_open() {
                 "直接返回不连上游，正文由引擎重新计长"
             } else if matches!(m.editor_source(), Some(EditorSource::Intercept(_))) {
-                "放行后按编辑后的请求继续发送"
+                "放行后按编辑后的请求继续发送，原请求命中的请求头规则会再次应用"
             } else {
                 "重放不经过规则引擎"
             }

@@ -262,12 +262,22 @@ async fn forward(
                                     captured_request.body_complete = true;
                                     let mut headers = respond_headers(headers);
                                     apply_response_rules(&mut headers, &matched);
+                                    let status = respond_status(&ctx, status);
+                                    // 204/304/HEAD 在线上没有 body，落库保持一致。
+                                    let body = if status == StatusCode::NO_CONTENT
+                                        || status == StatusCode::NOT_MODIFIED
+                                        || captured_request.method.eq_ignore_ascii_case("HEAD")
+                                    {
+                                        Bytes::new()
+                                    } else {
+                                        Bytes::from(body)
+                                    };
                                     return Ok(synthetic_response(
                                         &ctx,
                                         captured_request,
-                                        respond_status(&ctx, status),
+                                        status,
                                         headers,
-                                        Bytes::from(body),
+                                        body,
                                         client_version,
                                         clock,
                                     ));
@@ -498,6 +508,13 @@ async fn pre_read_body(
                 if let Some(data) = frame.data_ref() {
                     buffer.extend_from_slice(data);
                 }
+                // h2 不会用声明的 content-length 约束 DATA 帧，只能自己设上限。
+                if buffer.len() > ctx.config.max_body_bytes {
+                    return Ok(PreRead::Interrupted {
+                        prefix: buffer.freeze(),
+                        reason: "请求体超过抓取上限",
+                    });
+                }
             }
             Ok(Some(Err(err))) => return Err(err.to_string()),
         }
@@ -531,6 +548,10 @@ fn prepare_continue(
         }
     }
 
+    // 校验失败也要留下用户确认过的 body，先录制再解析其余字段。
+    request_recorder.record(&edit.body);
+    request_recorder.finish();
+
     let method = http::Method::from_bytes(edit.method.trim().as_bytes())
         .map_err(|err| format!("无效的请求方法 {}：{err}", edit.method))?;
 
@@ -542,12 +563,7 @@ fn prepare_continue(
             .map_err(|err| format!("无效的首部值 {}：{err}", header.value))?;
         headers.append(name, value);
     }
-    let uri: http::Uri = edit
-        .url
-        .parse()
-        .map_err(|err| format!("无效的 URL {}：{err}", edit.url))?;
-    let target = http1::resolve_target(&uri, &http::HeaderMap::new(), Scheme::Http, None)
-        .map_err(|err| format!("无效的 URL {}：{err}", edit.url))?;
+    let target = http1::resolve_edited_url(&edit.url)?;
 
     let mut headers = http1::filter_headers(&headers);
     // 编辑后的 body 由 hyper 重新计算长度，旧的长度与分块标记必须清掉。
@@ -559,8 +575,6 @@ fn prepare_continue(
         }
     }
 
-    request_recorder.record(&edit.body);
-    request_recorder.finish();
     let snapshot = request_recorder.snapshot();
 
     captured.origin = Origin::Intercept;
@@ -586,14 +600,18 @@ fn prepare_continue(
     })
 }
 
+/// 1xx 不能作为最终响应，hyper 会改写成 500 且与落库不一致，这里直接归为 502。
 fn respond_status(ctx: &ProxyContext, status: u16) -> StatusCode {
-    StatusCode::from_u16(status).unwrap_or_else(|_| {
-        ctx.log(
-            LogLevel::Warn,
-            format!("断点响应状态码 {status} 无效，改用 502"),
-        );
-        StatusCode::BAD_GATEWAY
-    })
+    match StatusCode::from_u16(status) {
+        Ok(code) if (200..=599).contains(&status) => code,
+        _ => {
+            ctx.log(
+                LogLevel::Warn,
+                format!("断点响应状态码 {status} 无法直接返回，改用 502"),
+            );
+            StatusCode::BAD_GATEWAY
+        }
+    }
 }
 
 fn respond_headers(headers: Vec<(String, String)>) -> http::HeaderMap {
