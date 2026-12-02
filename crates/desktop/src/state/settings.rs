@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use proxy_engine::rules::Rule;
-use proxy_engine::EngineConfig;
+use proxy_engine::{EngineConfig, InterceptFilter};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +33,10 @@ pub struct Settings {
     /// 请求 / 响应规则。
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// 断点总开关的持久化镜像；运行时以引擎的 `InterceptControl` 为准。
+    pub intercept_enabled: bool,
+    /// 断点过滤器：三个条件同时满足才暂停。
+    pub intercept_filter: InterceptFilter,
 }
 
 impl Default for Settings {
@@ -47,6 +51,8 @@ impl Default for Settings {
             system_proxy: false,
             theme: Theme::System,
             rules: Vec::new(),
+            intercept_enabled: false,
+            intercept_filter: InterceptFilter::default(),
         }
     }
 }
@@ -199,6 +205,24 @@ mod tests {
         assert_eq!(loaded.rules.len(), 1);
         assert_eq!(loaded.rules[0].name, "mock");
         assert_eq!(loaded.engine_config().rules.len(), 1);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn intercept_state_survives_restart() {
+        let path = temp_path("intercept");
+        let mut settings = Settings {
+            intercept_enabled: true,
+            ..Settings::default()
+        };
+        settings.intercept_filter.method = Some("POST".into());
+        settings.intercept_filter.url_contains = "/api/".into();
+        settings.intercept_filter.host_suffix = "example.com".into();
+
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path);
+        assert!(loaded.intercept_enabled);
+        assert_eq!(loaded.intercept_filter, settings.intercept_filter);
         fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

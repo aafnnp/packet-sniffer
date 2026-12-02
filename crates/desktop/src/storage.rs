@@ -371,13 +371,14 @@ pub fn default_history_path() -> PathBuf {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use common::types::{CapturedRequest, Scheme};
+    use common::types::{CapturedRequest, Origin, Scheme};
     use uuid::Uuid;
 
     fn exchange(url: &str) -> CapturedExchange {
         CapturedExchange {
             request: CapturedRequest {
                 id: Uuid::new_v4(),
+                origin: Origin::Live,
                 scheme: Scheme::Https,
                 method: "GET".into(),
                 url: url.into(),
