@@ -34,9 +34,6 @@ jobs:
         with:
           version: v0.3.0
 
-      - name: Validate NSH app
-        run: nsh check crates/desktop-ui
-
       - name: Install Linux system dependencies
         run: |
           sudo apt-get update
@@ -56,6 +53,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test
+
+      - name: Validate NSH app
+        run: nsh check crates/desktop-ui
 
       - name: Check formatting
         run: cargo fmt --all -- --check
