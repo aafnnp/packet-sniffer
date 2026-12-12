@@ -372,7 +372,16 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use common::types::{CapturedRequest, Origin, Scheme};
+    use std::time::{Duration, Instant};
     use uuid::Uuid;
+
+    fn wait_for(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "condition was not met in time");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     fn exchange(url: &str) -> CapturedExchange {
         CapturedExchange {
@@ -419,7 +428,12 @@ mod tests {
                 comment: "看这里".into(),
             },
         );
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        wait_for(|| {
+            let records = store.load_recent(10);
+            records.len() == 2
+                && records[1].annotation.highlight == Highlight::Red
+                && records[1].annotation.comment == "看这里"
+        });
 
         let records = store.load_recent(10);
         assert_eq!(records.len(), 2);
@@ -428,11 +442,11 @@ mod tests {
         assert_eq!(records[1].annotation.comment, "看这里");
 
         store.delete(first.request.id);
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        wait_for(|| store.load_recent(10).len() == 1);
         assert_eq!(store.load_recent(10).len(), 1);
 
         store.clear();
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        wait_for(|| store.load_recent(10).is_empty());
         assert!(store.load_recent(10).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
