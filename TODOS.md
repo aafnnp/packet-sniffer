@@ -2,7 +2,7 @@
 
 ## Proxy Engine
 
-### h2 / chunked 上传请求的断点支持
+### h2 / chunked 上传请求的断点支持 ✅ 已完成（缓冲到上限后暂停或放行）
 
 **What:** 让没有已知总长的上传请求（h2 无 content-length、transfer-encoding: chunked）也能进入断点。
 **Why:** 上传接口调试时断点会静默不生效，用户看到「开关开着但这条没停」。
@@ -11,7 +11,7 @@
 **Priority:** P2
 **Depends on:** 断点改包 v1
 
-### 重放记录的留存与过滤
+### 重放记录的留存与过滤 ✅ 已完成（「只看重放」筛选 + 清空重放记录）
 
 **What:** 为重放记录增加「只看重放」筛选或清理策略。
 **Why:** 反复重放同一请求会让历史列表迅速变长，削弱「抓完就能改」的体验。
@@ -20,7 +20,7 @@
 **Priority:** P3
 **Depends on:** 重放 v1（Origin 字段）
 
-### WebSocket Upgrade 支持
+### WebSocket Upgrade 支持 ✅ 已完成（抓帧 + 断点 + 重放，含界面接入）
 
 **What:** 让 MITM 转发保留 Upgrade 语义，使 WebSocket 流量可抓、可断点、可重放。
 **Why:** 当前 `filter_headers` 把 `upgrade` 当逐跳首部删除，WebSocket 调试完全缺席。
@@ -31,7 +31,7 @@
 
 ## 设计与文档
 
-### 补一份 DESIGN.md
+### 补一份 DESIGN.md ✅ 已完成（`DESIGN.md` 已随本次打磨落地）
 
 **What:** 把设计 token、控件与页面骨架写成 `DESIGN.md`：颜色/圆角/高度、按钮与提示条用法、页头 44px、表格与编辑器的复用规则、明暗主题。
 **Why:** 设计规则现在只存在于 `theme.rs` 与各页面代码里；每批新 UI 都要重新读代码猜规范，视觉一致性会漂移。

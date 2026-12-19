@@ -235,6 +235,7 @@ fn rows(ctx: Ctx) -> impl IntoElement {
                 })
                 .estimated_item_size(px(size::ROW))
                 .follow_end(px(120.0))
+                .element_ref(&ctx.list_ref)
                 .flex_1()
             }
         })

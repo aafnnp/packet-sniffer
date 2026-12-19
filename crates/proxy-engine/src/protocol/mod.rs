@@ -3,3 +3,4 @@
 pub mod body;
 pub mod decompress;
 pub mod http1;
+pub mod websocket;

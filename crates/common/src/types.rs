@@ -192,6 +192,9 @@ pub struct CapturedExchange {
     pub error: Option<String>,
     pub duration_ms: u64,
     pub completed_at: Option<DateTime<Utc>>,
+    /// WebSocket 连接抓取到的帧（普通 HTTP 交换为空）。
+    #[serde(default)]
+    pub websocket_frames: Vec<WebSocketFrame>,
 }
 
 impl CapturedExchange {
@@ -282,6 +285,61 @@ pub enum InterceptDecision {
     Abort,
 }
 
+/// WebSocket 帧方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WsDirection {
+    /// 客户端 → 服务端。
+    Client,
+    /// 服务端 → 客户端。
+    Server,
+}
+
+impl fmt::Display for WsDirection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            WsDirection::Client => "client",
+            WsDirection::Server => "server",
+        })
+    }
+}
+
+/// 抓取到的一条 WebSocket 帧（帧级，不做消息重组）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSocketFrame {
+    pub direction: WsDirection,
+    /// RFC 6455 opcode：1=text 2=binary 8=close 9=ping 10=pong。
+    pub opcode: u8,
+    /// 是否为消息最后一帧。
+    pub fin: bool,
+    pub payload: Vec<u8>,
+    pub at: DateTime<Utc>,
+}
+
+/// WebSocket 断点决定：作用于一条待转发的客户端→服务端消息。
+#[derive(Debug, Clone)]
+pub enum WsInterceptDecision {
+    /// 原样转发。
+    Forward,
+    /// 用新负载重帧后转发（客户端帧会重新掩码）。
+    Edit { payload: Vec<u8> },
+    /// 丢弃该消息，不转发。
+    Drop,
+    /// 回一条 close 帧给客户端并断开隧道。
+    Close { code: u16, reason: String },
+}
+
+/// WebSocket 断点暂停的轻量快照（UI 轮询用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsPendingSnapshot {
+    pub message_id: RequestId,
+    pub connection_id: RequestId,
+    pub frame: WebSocketFrame,
+    /// 距超时放行还剩的毫秒数，过期后饱和为 0。
+    #[serde(default)]
+    pub remaining_ms: u64,
+}
+
 impl RequestEdit {
     /// 从历史记录预填；`BodyState` 映射只写在这一处。
     pub fn from_request(request: &CapturedRequest) -> Self {
@@ -325,6 +383,7 @@ pub enum LogLevel {
 
 /// 引擎向 UI 推送的事件，是引擎与 UI 之间唯一的耦合面。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // 事件经广播通道瞬时传递，非批量存储
 pub enum EngineEvent {
     /// 引擎开始监听。
     Started {
@@ -346,6 +405,19 @@ pub enum EngineEvent {
     InterceptResolved { id: RequestId },
     /// 引擎级日志 / 错误。
     Log { level: LogLevel, message: String },
+    /// WebSocket 连接收到一条新帧（实时推送，连接结束后以完整交换落库）。
+    WebSocketFrame {
+        id: RequestId,
+        frame: WebSocketFrame,
+    },
+    /// WebSocket 断点命中：一条客户端→服务端消息等待决定。
+    WebSocketInterceptPaused {
+        connection_id: RequestId,
+        message_id: RequestId,
+        frame: WebSocketFrame,
+    },
+    /// WebSocket 断点暂停结束（已提交决定、超时或关闭开关放行）。
+    WebSocketInterceptResolved { message_id: RequestId },
 }
 
 #[cfg(test)]
@@ -400,6 +472,7 @@ mod tests {
             error: None,
             duration_ms: 12,
             completed_at: None,
+            websocket_frames: Vec::new(),
         };
         let summary = exchange.summary();
         assert!(!summary.completed);

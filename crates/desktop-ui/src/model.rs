@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use async_channel::Receiver;
 use common::types::{
-    BodyState, CapturedRequest, EngineEvent, Header, InterceptDecision, LogLevel, RequestEdit,
-    RequestId, RequestSummary, Scheme,
+    BodyState, CapturedRequest, EngineEvent, Header, InterceptDecision, LogLevel, Origin,
+    RequestEdit, RequestId, RequestSummary, Scheme, WsInterceptDecision, WsPendingSnapshot,
 };
 use desktop::app::{App, EngineStatus};
 use desktop::bridge::EventBridge;
-use desktop::state::{Settings, Theme as AppearanceSetting, default_settings_path};
+use desktop::state::{Settings, Theme as AppearanceSetting, UiPrefs, default_settings_path};
 use desktop::storage::{Annotation, Highlight, HistoryStore, default_history_path};
 use proxy_engine::protocol::http1::resolve_edited_url;
 use proxy_engine::{InterceptFilter, PendingSnapshot, ProxyEngine};
@@ -30,6 +30,7 @@ pub enum View {
     Settings,
     Rules,
     Editor,
+    WsFrame,
 }
 
 /// 编辑器草稿的来源：历史记录，或暂停中的断点请求。
@@ -199,6 +200,37 @@ impl SortKey {
     }
 }
 
+impl SortKey {
+    /// 持久化用的稳定标识；未知值回落为 `Index`。
+    pub fn stored(self) -> &'static str {
+        match self {
+            SortKey::Index => "index",
+            SortKey::Url => "url",
+            SortKey::Client => "client",
+            SortKey::Method => "method",
+            SortKey::Status => "status",
+            SortKey::Time => "time",
+            SortKey::Duration => "duration",
+            SortKey::RequestSize => "request_size",
+            SortKey::ResponseSize => "response_size",
+        }
+    }
+
+    pub fn from_stored(s: &str) -> Self {
+        match s {
+            "url" => SortKey::Url,
+            "client" => SortKey::Client,
+            "method" => SortKey::Method,
+            "status" => SortKey::Status,
+            "time" => SortKey::Time,
+            "duration" => SortKey::Duration,
+            "request_size" => SortKey::RequestSize,
+            "response_size" => SortKey::ResponseSize,
+            _ => SortKey::Index,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KindFilter {
     All,
@@ -206,15 +238,17 @@ pub enum KindFilter {
     Https,
     Json,
     Errors,
+    Replay,
 }
 
 impl KindFilter {
-    pub const ALL: [KindFilter; 5] = [
+    pub const ALL: [KindFilter; 6] = [
         KindFilter::All,
         KindFilter::Http,
         KindFilter::Https,
         KindFilter::Json,
         KindFilter::Errors,
+        KindFilter::Replay,
     ];
 
     pub fn label(self) -> &'static str {
@@ -224,6 +258,32 @@ impl KindFilter {
             KindFilter::Https => "HTTPS",
             KindFilter::Json => "JSON",
             KindFilter::Errors => "错误",
+            KindFilter::Replay => "重放",
+        }
+    }
+}
+
+impl KindFilter {
+    /// 持久化用的稳定标识；未知值回落为 `All`。
+    pub fn stored(self) -> &'static str {
+        match self {
+            KindFilter::All => "all",
+            KindFilter::Http => "http",
+            KindFilter::Https => "https",
+            KindFilter::Json => "json",
+            KindFilter::Errors => "errors",
+            KindFilter::Replay => "replay",
+        }
+    }
+
+    pub fn from_stored(s: &str) -> Self {
+        match s {
+            "http" => KindFilter::Http,
+            "https" => KindFilter::Https,
+            "json" => KindFilter::Json,
+            "errors" => KindFilter::Errors,
+            "replay" => KindFilter::Replay,
+            _ => KindFilter::All,
         }
     }
 }
@@ -436,6 +496,18 @@ pub struct Model {
     pending: Vec<PendingSnapshot>,
     /// 轮询缓存：id 集合与整秒剩余时间不变就不重绘。
     pending_ticks: Vec<(RequestId, u64)>,
+    /// 暂停中的 WebSocket 消息；剩余毫秒从大到小，第一条即最近暂停的。
+    pending_ws: Vec<WsPendingSnapshot>,
+    /// WS 暂停队列的轮询缓存。
+    pending_ws_ticks: Vec<(RequestId, u64)>,
+    /// 当前正在编辑的 WS 暂停消息 id。
+    ws_message_id: Option<RequestId>,
+    /// WS 帧负载的编辑草稿（文本）。
+    ws_payload_draft: String,
+    /// 当前帧是否为可编辑文本帧（opcode=1 且负载为合法 UTF-8）。
+    ws_frame_editable: bool,
+    /// 向当前 WS 连接注入文本帧的草稿。
+    ws_replay_draft: String,
     /// 已推给引擎的过滤器；设置页编辑的草稿只有点「应用」才会复制到这里并保存。
     intercept_filter_applied: InterceptFilter,
     intercept_filter_draft: InterceptFilter,
@@ -502,23 +574,24 @@ impl Model {
         let draft = SettingsDraft::from_settings(&settings);
         let intercept_filter_draft = settings.intercept_filter.clone();
         let intercept_filter_applied = intercept_filter_draft.clone();
+        let ui = settings.ui.clone();
         let mut model = Self {
             app,
             settings,
             view: View::Traffic,
-            kind: KindFilter::All,
-            method: None,
-            query: String::new(),
-            host: None,
-            client: None,
-            pinned_only: false,
+            kind: KindFilter::from_stored(&ui.kind),
+            method: ui.method.clone(),
+            query: ui.query.clone(),
+            host: ui.host.clone(),
+            client: ui.client.clone(),
+            pinned_only: ui.pinned_only,
             pinned: HashSet::new(),
             selected: None,
             auto_select: false,
             request_tab: RequestTab::Summary,
             response_tab: ResponseTab::Summary,
-            sort: SortKey::Index,
-            ascending: true,
+            sort: SortKey::from_stored(&ui.sort),
+            ascending: ui.ascending,
             rows: Vec::new(),
             hosts: Vec::new(),
             clients: Vec::new(),
@@ -549,6 +622,12 @@ impl Model {
             editor_sending: false,
             pending: Vec::new(),
             pending_ticks: Vec::new(),
+            pending_ws: Vec::new(),
+            pending_ws_ticks: Vec::new(),
+            ws_message_id: None,
+            ws_payload_draft: String::new(),
+            ws_frame_editable: false,
+            ws_replay_draft: String::new(),
             intercept_filter_applied,
             intercept_filter_draft,
             started: false,
@@ -577,6 +656,22 @@ impl Model {
 
     pub fn shutdown(&mut self) {
         self.stop_engine();
+        self.persist_ui_prefs();
+    }
+
+    /// 把当前筛选 / 排序状态写回设置并落盘，下次启动恢复。
+    fn persist_ui_prefs(&mut self) {
+        self.settings.ui = UiPrefs {
+            kind: self.kind.stored().to_string(),
+            method: self.method.clone(),
+            query: self.query.clone(),
+            host: self.host.clone(),
+            client: self.client.clone(),
+            pinned_only: self.pinned_only,
+            sort: self.sort.stored().to_string(),
+            ascending: self.ascending,
+        };
+        let _ = self.settings.save(&default_settings_path());
     }
 
     /// 从事件桥取走已到达的事件；有变化时返回 `true`。
@@ -648,7 +743,7 @@ impl Model {
         changed
     }
 
-    /// 每 120ms 轮询一次暂停队列，但只有 id 集合或整秒剩余时间变化才触发重绘。
+    /// 每 120ms 轮询一次 HTTP 与 WS 暂停队列，只有 id 集合或整秒剩余时间变化才触发重绘。
     fn refresh_pending(&mut self) -> bool {
         let mut snapshots = self
             .engine
@@ -662,11 +757,26 @@ impl Model {
             .map(|snapshot| (snapshot.id, snapshot.remaining.as_secs()))
             .collect();
         ticks.sort_by_key(|(id, _)| *id);
-        if ticks == self.pending_ticks {
+
+        let mut ws_snapshots = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.pending_websocket_intercepts())
+            .unwrap_or_default();
+        ws_snapshots.sort_by_key(|left| std::cmp::Reverse(left.remaining_ms));
+        let mut ws_ticks: Vec<(RequestId, u64)> = ws_snapshots
+            .iter()
+            .map(|snapshot| (snapshot.message_id, snapshot.remaining_ms / 1000))
+            .collect();
+        ws_ticks.sort_by_key(|(id, _)| *id);
+
+        if ticks == self.pending_ticks && ws_ticks == self.pending_ws_ticks {
             return false;
         }
         self.pending = snapshots;
         self.pending_ticks = ticks;
+        self.pending_ws = ws_snapshots;
+        self.pending_ws_ticks = ws_ticks;
         true
     }
 
@@ -1032,12 +1142,51 @@ impl Model {
                     return false;
                 }
             }
+            KindFilter::Replay => {
+                if summary.origin != Origin::Replay {
+                    return false;
+                }
+            }
         }
         let query = self.query.trim().to_lowercase();
-        query.is_empty()
-            || summary.url.to_lowercase().contains(&query)
+        if query.is_empty() {
+            return true;
+        }
+        summary.url.to_lowercase().contains(&query)
             || summary.host.to_lowercase().contains(&query)
             || summary.method.to_lowercase().contains(&query)
+            || self.exchange_matches_query(summary.id, &query)
+    }
+
+    /// 查询串是否命中请求/响应的首部、正文或错误文本（大小写不敏感）。
+    fn exchange_matches_query(&self, id: RequestId, query: &str) -> bool {
+        let Some(exchange) = self.app.exchange(id) else {
+            return false;
+        };
+        let request = &exchange.request;
+        if request.headers.iter().any(|h| {
+            h.name.to_lowercase().contains(query) || h.value.to_lowercase().contains(query)
+        }) || String::from_utf8_lossy(&request.body)
+            .to_lowercase()
+            .contains(query)
+        {
+            return true;
+        }
+        if let Some(response) = &exchange.response
+            && (response.headers.iter().any(|h| {
+                h.name.to_lowercase().contains(query) || h.value.to_lowercase().contains(query)
+            }) || response.trailers.iter().any(|h| {
+                h.name.to_lowercase().contains(query) || h.value.to_lowercase().contains(query)
+            }) || String::from_utf8_lossy(&response.body)
+                .to_lowercase()
+                .contains(query))
+        {
+            return true;
+        }
+        exchange
+            .error
+            .as_ref()
+            .is_some_and(|e| e.to_lowercase().contains(query))
     }
 
     pub fn select(&mut self, id: RequestId) {
@@ -1046,6 +1195,32 @@ impl Model {
         self.response_tab = ResponseTab::Summary;
         self.detail_dirty = true;
         self.refresh();
+    }
+
+    /// 键盘 ↑/↓ 在筛选后的行列表里移动选中项，返回新行在 `rows` 中的索引。
+    /// 非主页面（设置/规则/编辑器）不响应，交由文本框自行处理。
+    pub fn select_relative(&mut self, delta: isize) -> Option<usize> {
+        if self.view != View::Traffic || self.rows.is_empty() {
+            return None;
+        }
+        let current = self
+            .selected
+            .and_then(|id| self.rows.iter().position(|row| row.summary.id == id));
+        let next = match current {
+            Some(i) => (i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize,
+            None => {
+                if delta < 0 {
+                    self.rows.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        let row = self.rows.get(next)?;
+        self.selected = Some(row.summary.id);
+        self.detail_dirty = true;
+        self.refresh();
+        Some(next)
     }
 
     pub fn clear(&mut self) {
@@ -1090,6 +1265,38 @@ impl Model {
             self.detail_dirty = true;
         }
         self.refresh();
+    }
+
+    /// 删除全部重放记录（`origin=Replay`），返回删除条数。
+    pub fn remove_replay_records(&mut self) -> usize {
+        let ids: Vec<RequestId> = self
+            .app
+            .requests
+            .iter()
+            .filter(|summary| summary.origin == Origin::Replay)
+            .map(|summary| summary.id)
+            .collect();
+        if ids.is_empty() {
+            return 0;
+        }
+        for id in &ids {
+            self.app.remove(*id);
+            self.pinned.remove(id);
+            self.clients_by_id.remove(id);
+            self.annotations.remove(id);
+        }
+        if let Some(store) = &self.store {
+            store.delete_many(&ids);
+        }
+        self.history_count = self.history_count.saturating_sub(ids.len());
+        if self.selected.is_some_and(|id| ids.contains(&id)) {
+            self.selected = None;
+            self.detail = None;
+            self.detail_dirty = true;
+        }
+        self.notice = Some(format!("已删除 {} 条重放记录", ids.len()));
+        self.refresh();
+        ids.len()
     }
 
     pub fn annotation(&self, id: RequestId) -> Annotation {
@@ -1217,6 +1424,12 @@ impl Model {
         if view != View::Editor {
             self.editor_source = None;
             self.editor_sending = false;
+        }
+        if view != View::WsFrame {
+            self.ws_message_id = None;
+            self.ws_payload_draft.clear();
+            self.ws_frame_editable = false;
+            self.ws_replay_draft.clear();
         }
         if view == View::Settings {
             self.draft = SettingsDraft::from_settings(&self.settings);
@@ -1378,14 +1591,27 @@ impl Model {
     }
 
     pub fn pending_count(&self) -> usize {
+        self.pending.len() + self.pending_ws.len()
+    }
+
+    pub fn pending_http_count(&self) -> usize {
         self.pending.len()
     }
 
-    /// 最近暂停请求的剩余整秒，用于暂停条文案。
+    pub fn pending_ws_count(&self) -> usize {
+        self.pending_ws.len()
+    }
+
+    /// 最近暂停项（HTTP 请求或 WS 消息）的剩余整秒，用于暂停条文案。
     pub fn pending_seconds(&self) -> Option<u64> {
-        self.pending
-            .first()
-            .map(|snapshot| snapshot.remaining.as_secs())
+        let http = self.pending.first().map(|s| s.remaining.as_secs());
+        let ws = self.pending_ws.first().map(|s| s.remaining_ms / 1000);
+        match (http, ws) {
+            (Some(http), Some(ws)) => Some(http.max(ws)),
+            (Some(http), None) => Some(http),
+            (None, Some(ws)) => Some(ws),
+            (None, None) => None,
+        }
     }
 
     /// 当前编辑的暂停请求在队列中的位置（从 1 开始）与队列长度。
@@ -1397,9 +1623,24 @@ impl Model {
         Some((index + 1, self.pending.len()))
     }
 
-    /// 暂停条上的「查看」：打开最近暂停的一条，不改变用户所在的页面状态。
+    /// 暂停条上的「查看」：打开 HTTP 与 WS 两队列中剩余时间更长（更晚暂停）的那条。
     pub fn view_pending(&mut self) {
-        if let Some(snapshot) = self.pending.first() {
+        let http = self.pending.first().map(|s| s.remaining);
+        let ws = self
+            .pending_ws
+            .first()
+            .map(|s| Duration::from_millis(s.remaining_ms));
+        let open_ws = match (http, ws) {
+            (Some(http), Some(ws)) => ws > http,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if open_ws {
+            if let Some(snapshot) = self.pending_ws.first() {
+                let id = snapshot.message_id;
+                self.open_ws_frame(id);
+            }
+        } else if let Some(snapshot) = self.pending.first() {
             self.open_editor(EditorSource::Intercept(snapshot.id));
         }
     }
@@ -1416,6 +1657,136 @@ impl Model {
         let index = current.map_or(0, |index| (index + 1) % self.pending.len());
         let id = self.pending[index].id;
         self.open_editor(EditorSource::Intercept(id));
+    }
+
+    /// 打开一条暂停中的 WS 消息到帧编辑页。
+    pub fn open_ws_frame(&mut self, message_id: RequestId) {
+        let Some(snapshot) = self
+            .pending_ws
+            .iter()
+            .find(|snapshot| snapshot.message_id == message_id)
+            .cloned()
+        else {
+            self.status.error = Some("该 WS 消息已不在暂停队列中".to_string());
+            return;
+        };
+        self.ws_message_id = Some(message_id);
+        // 只有文本帧（opcode=1）且负载是合法 UTF-8 才允许改包，
+        // 二进制 / 分片帧只能查看并原样放行，避免 lossy 文本往返损坏负载。
+        self.ws_frame_editable = snapshot.frame.opcode == 0x1
+            && std::str::from_utf8(&snapshot.frame.payload).is_ok();
+        self.ws_payload_draft = String::from_utf8_lossy(&snapshot.frame.payload).into_owned();
+        self.status.error = None;
+        self.view = View::WsFrame;
+    }
+
+    pub fn close_ws_frame(&mut self) {
+        if self.view != View::WsFrame {
+            return;
+        }
+        self.ws_message_id = None;
+        self.ws_payload_draft.clear();
+        self.ws_frame_editable = false;
+        self.ws_replay_draft.clear();
+        self.view = View::Traffic;
+    }
+
+    /// 当前 WS 帧编辑页对应的暂停快照。
+    pub fn ws_frame_snapshot(&self) -> Option<WsPendingSnapshot> {
+        let id = self.ws_message_id?;
+        self.pending_ws
+            .iter()
+            .find(|snapshot| snapshot.message_id == id)
+            .cloned()
+    }
+
+    pub fn ws_payload_draft(&self) -> &str {
+        &self.ws_payload_draft
+    }
+
+    pub fn ws_frame_editable(&self) -> bool {
+        self.ws_frame_editable
+    }
+
+    pub fn current_ws_message_id(&self) -> Option<RequestId> {
+        self.ws_message_id
+    }
+
+    pub fn ws_replay_draft(&self) -> &str {
+        &self.ws_replay_draft
+    }
+
+    pub fn set_ws_replay_draft(&mut self, value: String) {
+        self.ws_replay_draft = value;
+    }
+
+    pub fn set_ws_payload(&mut self, value: String) {
+        self.ws_payload_draft = value;
+    }
+
+    /// 暂停消息在编辑期间被放行（超时、关闭开关或提交返回 false）。
+    pub fn ws_frame_stale(&self) -> bool {
+        let Some(id) = self.ws_message_id else {
+            return false;
+        };
+        self.status.running && self.pending_ws.iter().all(|s| s.message_id != id)
+    }
+
+    /// 当前编辑的 WS 消息在队列中的位置（从 1 开始）与队列长度。
+    pub fn ws_frame_position(&self) -> Option<(usize, usize)> {
+        let id = self.ws_message_id?;
+        let index = self.pending_ws.iter().position(|s| s.message_id == id)?;
+        Some((index + 1, self.pending_ws.len()))
+    }
+
+    /// 切换到队列里的下一条 WS 暂停消息。
+    pub fn next_pending_ws(&mut self) {
+        if self.pending_ws.len() < 2 {
+            return;
+        }
+        let current = self
+            .ws_message_id
+            .and_then(|id| self.pending_ws.iter().position(|s| s.message_id == id));
+        let index = current.map_or(0, |index| (index + 1) % self.pending_ws.len());
+        let id = self.pending_ws[index].message_id;
+        self.open_ws_frame(id);
+    }
+
+    /// 提交一条暂停 WS 消息的决定；失败的 id 说明它已超时或被别的路径放行。
+    pub fn resolve_ws(&mut self, message_id: RequestId, decision: WsInterceptDecision) {
+        let Some(engine) = self.engine.clone() else {
+            self.status.error = Some("发送失败：引擎未启动".to_string());
+            return;
+        };
+        if engine.resolve_websocket_intercept(message_id, decision) {
+            self.ws_message_id = None;
+            self.ws_payload_draft.clear();
+            self.ws_frame_editable = false;
+            self.ws_replay_draft.clear();
+            if self.view == View::WsFrame {
+                self.view = View::Traffic;
+            }
+            self.status.error = None;
+        } else {
+            self.pending_ws.retain(|s| s.message_id != message_id);
+            self.pending_ws_ticks
+                .retain(|(pending_id, _)| *pending_id != message_id);
+        }
+    }
+
+    /// 向一条存活的 WS 连接注入一条文本消息（重放）。
+    pub fn replay_ws(&mut self, connection_id: RequestId, payload: String) {
+        let Some(engine) = self.engine.clone() else {
+            self.status.error = Some("发送失败：引擎未启动".to_string());
+            return;
+        };
+        if engine.replay_websocket(connection_id, payload.into_bytes()) {
+            self.notice = Some("已注入一条文本帧".to_string());
+            self.status.error = None;
+        } else {
+            self.status.error = Some("该连接已断开，无法重放".to_string());
+        }
+        self.refresh();
     }
 
     pub fn editor_draft(&self) -> Option<&EditorDraft> {
@@ -2208,6 +2579,7 @@ mod tests {
             error: None,
             duration_ms: 12,
             completed_at: Some(Utc::now()),
+            websocket_frames: Vec::new(),
         }
     }
 
@@ -2337,6 +2709,7 @@ mod tests {
                 error: None,
                 duration_ms: 5,
                 completed_at: Some(Utc::now()),
+                websocket_frames: Vec::new(),
             },
         });
         model.apply_event(EngineEvent::RequestCompleted {
@@ -2356,6 +2729,7 @@ mod tests {
                 error: None,
                 duration_ms: 50,
                 completed_at: Some(Utc::now()),
+                websocket_frames: Vec::new(),
             },
         });
         model.refresh();

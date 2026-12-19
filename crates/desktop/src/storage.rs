@@ -115,6 +115,7 @@ enum DbOp {
         comment: String,
     },
     Delete(String),
+    DeleteMany(Vec<String>),
     Clear,
     Prune(usize),
     Shutdown,
@@ -185,6 +186,14 @@ impl HistoryStore {
 
     pub fn delete(&self, id: RequestId) {
         let _ = self.tx.send(DbOp::Delete(id.to_string()));
+    }
+
+    pub fn delete_many(&self, ids: &[RequestId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let _ = self.tx.send(DbOp::DeleteMany(ids));
     }
 
     pub fn clear(&self) {
@@ -337,6 +346,19 @@ fn writer_loop(path: &Path, rx: mpsc::Receiver<DbOp>) {
             DbOp::Delete(id) => connection
                 .execute("DELETE FROM exchanges WHERE id = ?1", [id])
                 .map(|_| ()),
+            DbOp::DeleteMany(ids) => {
+                if ids.is_empty() {
+                    Ok(())
+                } else {
+                    let placeholders = vec!["?"; ids.len()].join(",");
+                    connection
+                        .execute(
+                            &format!("DELETE FROM exchanges WHERE id IN ({placeholders})"),
+                            rusqlite::params_from_iter(ids.iter()),
+                        )
+                        .map(|_| ())
+                }
+            }
             DbOp::Clear => connection.execute("DELETE FROM exchanges", []).map(|_| ()),
             DbOp::Prune(capacity) => prune(&connection, capacity),
             DbOp::Shutdown => break,
@@ -405,6 +427,7 @@ mod tests {
             error: None,
             duration_ms: 3,
             completed_at: Some(Utc::now()),
+            websocket_frames: Vec::new(),
         }
     }
 

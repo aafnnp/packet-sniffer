@@ -8,3 +8,4 @@ pub mod rules;
 pub mod settings;
 pub mod table;
 pub mod widgets;
+pub mod ws_frame;

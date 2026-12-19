@@ -25,6 +25,9 @@ pub fn is_http2(alpn: Option<&[u8]>) -> bool {
     alpn == Some(ALPN_H2)
 }
 
+/// ring 纯 Rust 实现，无 C 依赖、构建更轻；代价是不支持后量子算法，
+/// 故显式压制弃用告警（若未来需要 PQ 支持再切换 aws-lc-rs）。
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

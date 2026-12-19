@@ -131,6 +131,7 @@ mod tests {
             error: None,
             duration_ms: 0,
             completed_at: None,
+            websocket_frames: Vec::new(),
         }
     }
 

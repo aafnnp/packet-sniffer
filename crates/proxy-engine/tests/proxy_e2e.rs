@@ -18,13 +18,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use common::types::{
     BodyState, CapturedExchange, EngineEvent, Header, InterceptDecision, Origin, RequestEdit,
-    RequestId, Scheme,
+    RequestId, Scheme, WsInterceptDecision,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use proxy_engine::protocol::websocket::{frame_bytes, read_frame};
 use proxy_engine::rules::{Rule, RuleAction};
 use proxy_engine::{EngineConfig, EngineError, InterceptFilter, MemoryStore, ProxyEngine};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
@@ -44,6 +45,7 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+#[allow(deprecated)]
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -243,6 +245,34 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
         }
     });
     (addr, accepted)
+}
+
+/// 启动一个最小 WebSocket 回显上游：完成 101 握手后逐帧回显。
+async fn spawn_ws_echo_upstream() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _request = read_headers(&mut stream).await;
+                let response = "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: dummy\r\n\r\n";
+                let _ = stream.write_all(response.as_bytes()).await;
+                loop {
+                    let Ok(frame) = read_frame(&mut stream, 1 << 20).await else {
+                        break;
+                    };
+                    let echo = frame_bytes(frame.opcode, frame.fin, false, &frame.payload);
+                    if stream.write_all(&echo).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
 }
 
 /// TLS + ALPN h2 上游：读完整请求体后回显长度，用于验证大体积 h2 上传不被截断。
@@ -1699,6 +1729,69 @@ async fn intercept_filters_gate_pausing() {
     stop_engine(engine, run, dir).await;
 }
 
+/// CP3g：分块编码（大小未知）的请求体未超上限时进断点，编辑后按新 body 转发。
+/// h2 无 content-length 走同一条 `pre_read_body` 缓冲路径，由同一上限逻辑兜底。
+#[tokio::test]
+async fn chunked_request_within_limit_pauses_for_intercept() {
+    let (upstream, _accepted) = spawn_echo_upstream().await;
+    let dir = temp_dir("intercept-chunked");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, mut events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(5));
+
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let headers = format!(
+        "POST http://{upstream}/chunked HTTP/1.1\r\nHost: {upstream}\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    stream
+        .write_all(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+        .await
+        .unwrap();
+
+    let id = collect_paused(&mut events, 1).await[0];
+    assert_eq!(
+        engine.pending_intercepts().len(),
+        1,
+        "分块请求应进入暂停队列"
+    );
+
+    let edit = RequestEdit {
+        method: "POST".into(),
+        url: format!("http://{upstream}/chunked"),
+        headers: Vec::new(),
+        body: b"edited".to_vec(),
+        body_state: BodyState::Complete,
+        allow_incomplete: false,
+    };
+    assert!(engine.resolve_intercept(id, InterceptDecision::Continue(edit)));
+
+    let (response_headers, body) = read_raw_response(&mut stream).await;
+    assert!(
+        response_headers.starts_with("HTTP/1.1 200"),
+        "编辑后的分块请求应转发：{response_headers}"
+    );
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("len:6"), "上游应收到编辑后的 body：{text}");
+    assert!(
+        text.contains("body:edited"),
+        "上游应收到编辑后的 body：{text}"
+    );
+
+    let exchange = wait_for_exchange(&engine.store(), |exchange| {
+        exchange.request.path == "/chunked"
+    })
+    .await;
+    assert_eq!(exchange.request.origin, Origin::Intercept);
+    assert_eq!(exchange.request.body, b"edited");
+    assert!(!exchange.request.body_truncated);
+    assert!(exchange.request.body_complete);
+
+    stop_engine(engine, run, dir).await;
+}
+
 /// CP3b：Respond 不连上游直接回包，伪造的 content-length 会被重算。
 #[tokio::test]
 async fn respond_decision_returns_synthetic_response() {
@@ -2231,5 +2324,110 @@ async fn live_forward_preserves_obs_text_headers() {
         "obs-text 首部在转发中被改写：{text}"
     );
 
+    stop_engine(engine, run, dir).await;
+}
+
+#[tokio::test]
+async fn websocket_upgrade_tunnels_and_captures_frames() {
+    let upstream = spawn_ws_echo_upstream().await;
+    let dir = temp_dir("ws-tunnel");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, _events, proxy_addr, run) = start_engine(config).await;
+
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let request = format!(
+        "GET http://{upstream}/chat HTTP/1.1\r\nhost: {upstream}\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let headers = read_headers(&mut stream).await;
+    assert!(
+        headers.starts_with("HTTP/1.1 101"),
+        "升级握手应返回 101：{headers}"
+    );
+
+    // 客户端发一条掩码文本帧，期望上游逐帧回显未掩码同负载。
+    let ping = frame_bytes(0x1, true, true, b"ping");
+    stream.write_all(&ping).await.unwrap();
+    let echoed = read_frame(&mut stream, 1 << 20).await.unwrap();
+    assert_eq!(echoed.opcode, 0x1);
+    assert_eq!(echoed.payload, b"ping");
+
+    // 断开连接，让隧道结束并补全交换记录，再校验帧已抓取。
+    let _ = stream.shutdown().await;
+    let store = engine.store();
+    // WebSocket 交换在握手后先以「进行中」落库（completed_at 为空），
+    // 隧道结束后才补全帧与耗时，所以不能复用 wait_for_exchange。
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let exchange = loop {
+        if let Some(found) = store
+            .list_all()
+            .into_iter()
+            .find(|e| e.request.url.contains("/chat") && e.completed_at.is_some())
+        {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "等待 WebSocket 交换完成超时");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(!exchange.websocket_frames.is_empty(), "应记录 WebSocket 帧");
+
+    stop_engine(engine, run, dir).await;
+}
+
+#[tokio::test]
+async fn websocket_intercept_pauses_and_resolves_edited_frame() {
+    let upstream = spawn_ws_echo_upstream().await;
+    let dir = temp_dir("ws-intercept");
+    let config = EngineConfig::new()
+        .with_port(0)
+        .with_ca_dir(dir.join("certs"));
+    let (engine, _events, proxy_addr, run) = start_engine(config).await;
+    engine.set_intercept(true, vec![], Duration::from_secs(5));
+
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let request = format!(
+        "GET http://{upstream}/chat HTTP/1.1\r\nhost: {upstream}\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let headers = read_headers(&mut stream).await;
+    assert!(
+        headers.starts_with("HTTP/1.1 101"),
+        "升级握手应返回 101：{headers}"
+    );
+
+    // 客户端发一条掩码文本帧，断点应暂停并等待决定。
+    stream.write_all(&frame_bytes(0x1, true, true, b"ping")).await.unwrap();
+
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let snapshot = loop {
+        if let Some(snapshot) = engine.pending_websocket_intercepts().into_iter().next() {
+            break snapshot;
+        }
+        assert!(Instant::now() < deadline, "等待 WS 断点暂停超时");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let message_id = snapshot.message_id;
+
+    // 暂停期间重放注入应即时送达上游，而不是排队到断点结束。
+    assert!(engine.replay_websocket(snapshot.connection_id, b"hello".to_vec()));
+    let injected = read_frame(&mut stream, 1 << 20).await.unwrap();
+    assert_eq!(injected.opcode, 0x1);
+    assert_eq!(injected.payload, b"hello", "暂停期间注入的帧应被上游回显");
+
+    // 编辑后放行：上游应回显编辑后的负载。
+    assert!(engine.resolve_websocket_intercept(
+        message_id,
+        WsInterceptDecision::Edit {
+            payload: b"edited".to_vec(),
+        },
+    ));
+
+    let echoed = read_frame(&mut stream, 1 << 20).await.unwrap();
+    assert_eq!(echoed.opcode, 0x1);
+    assert_eq!(echoed.payload, b"edited");
+
+    let _ = stream.shutdown().await;
     stop_engine(engine, run, dir).await;
 }

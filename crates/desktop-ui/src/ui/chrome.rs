@@ -128,6 +128,7 @@ pub fn toolbar(ctx: Ctx) -> impl IntoElement {
 fn app_menu(ctx: Ctx) -> impl IntoElement {
     let settings = { move || ctx.act(|m| m.set_view(View::Settings)) };
     let rules = { move || ctx.act(|m| m.set_view(View::Rules)) };
+    let clear_replays = { move || ctx.act(|m| { let _ = m.remove_replay_records(); }) };
     let shortcut = if cfg!(target_os = "macos") {
         "⌘,"
     } else {
@@ -150,6 +151,7 @@ fn app_menu(ctx: Ctx) -> impl IntoElement {
         .popup_class("min-w-[180px] rounded-md border border-border bg-popover p-1 shadow-lg")
         .child(menu_choice("设置", Some(shortcut), settings))
         .child(menu_choice("规则引擎", None, rules))
+        .child(menu_choice("清空重放记录", None, clear_replays))
 }
 
 fn menu_choice(
@@ -274,7 +276,11 @@ pub fn pause_bar(ctx: Ctx) -> impl IntoElement {
     let open = { move || ctx.act(|m| m.view_pending()) };
     view().child(
         when(
-            move || ctx.read(|m| m.view != View::Editor && m.pending_count() > 0),
+            move || {
+                ctx.read(|m| {
+                    m.view != View::Editor && m.view != View::WsFrame && m.pending_count() > 0
+                })
+            },
             move || {
                 view()
                     .h(px(34.0))
@@ -291,10 +297,19 @@ pub fn pause_bar(ctx: Ctx) -> impl IntoElement {
                         text(move || {
                             ctx.read(|m| {
                                 let seconds = m.pending_seconds().unwrap_or_default();
-                                format!(
-                                    "{} 个请求暂停中 · 最近一条剩 {seconds}s",
-                                    m.pending_count()
-                                )
+                                let http = m.pending_http_count();
+                                let ws = m.pending_ws_count();
+                                match (http, ws) {
+                                    (http, 0) => {
+                                        format!("{http} 个请求暂停中 · 最近一条剩 {seconds}s")
+                                    }
+                                    (0, ws) => {
+                                        format!("{ws} 条 WS 消息暂停中 · 最近一条剩 {seconds}s")
+                                    }
+                                    (http, ws) => format!(
+                                        "{http} 个请求 · {ws} 条 WS 消息暂停中 · 最近一条剩 {seconds}s"
+                                    ),
+                                }
                             })
                         })
                         .flex_1()
@@ -627,7 +642,7 @@ fn sidebar_filter(ctx: Ctx) -> impl IntoElement {
                 .flex_1()
                 .h_full()
                 .value(move || ctx_value.read(|m| m.query.clone()))
-                .placeholder("筛选 URL、域名或方法")
+                .placeholder("筛选 URL、域名、方法或内容")
                 .text_size(px(12.0))
                 .text_color(colors::TEXT)
                 .placeholder_color(color(colors::FAINT))

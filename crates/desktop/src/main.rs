@@ -346,7 +346,11 @@ fn render_event(app: &mut App, event: &EngineEvent) -> Option<String> {
         EngineEvent::RequestCompleted { exchange } => Some(format_exchange(exchange)),
         EngineEvent::Log { level, message } => Some(format!("[{level:?}] {message}")),
         // 断点暂停是 GUI 交互，headless 输出不呈现。
-        EngineEvent::InterceptPaused { .. } | EngineEvent::InterceptResolved { .. } => None,
+        EngineEvent::InterceptPaused { .. }
+        | EngineEvent::InterceptResolved { .. }
+        | EngineEvent::WebSocketFrame { .. }
+        | EngineEvent::WebSocketInterceptPaused { .. }
+        | EngineEvent::WebSocketInterceptResolved { .. } => None,
     }
 }
 
@@ -551,6 +555,7 @@ mod tests {
             error: None,
             duration_ms: 8,
             completed_at: None,
+            websocket_frames: Vec::new(),
         };
         assert_eq!(format_exchange(&exchange), "<- - GET 8ms 0B");
     }

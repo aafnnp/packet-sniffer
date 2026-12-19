@@ -37,6 +37,37 @@ pub struct Settings {
     pub intercept_enabled: bool,
     /// 断点过滤器：三个条件同时满足才暂停。
     pub intercept_filter: InterceptFilter,
+    /// 界面筛选 / 排序状态的持久化镜像。
+    pub ui: UiPrefs,
+}
+
+/// 界面筛选 / 排序状态的持久化镜像，随 `settings.json` 一起保存。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPrefs {
+    pub kind: String,
+    pub method: Option<String>,
+    pub query: String,
+    pub host: Option<String>,
+    pub client: Option<String>,
+    pub pinned_only: bool,
+    pub sort: String,
+    pub ascending: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            kind: String::new(),
+            method: None,
+            query: String::new(),
+            host: None,
+            client: None,
+            pinned_only: false,
+            sort: String::new(),
+            ascending: true,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -53,6 +84,7 @@ impl Default for Settings {
             rules: Vec::new(),
             intercept_enabled: false,
             intercept_filter: InterceptFilter::default(),
+            ui: UiPrefs::default(),
         }
     }
 }
@@ -238,5 +270,28 @@ mod tests {
         assert_eq!(config.store_capacity, 42);
         assert_eq!(config.max_body_bytes, 128);
         assert_eq!(settings.proxy_authority(), "127.0.0.1:8898");
+    }
+
+    #[test]
+    fn ui_prefs_survive_restart_and_default_when_missing() {
+        let path = temp_path("ui-prefs");
+        let mut settings = Settings::default();
+        settings.ui.kind = "replay".into();
+        settings.ui.query = "token".into();
+        settings.ui.method = Some("POST".into());
+        settings.ui.sort = "duration".into();
+        settings.ui.ascending = false;
+
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.ui.kind, "replay");
+        assert_eq!(loaded.ui.query, "token");
+        assert_eq!(loaded.ui.method.as_deref(), Some("POST"));
+        assert_eq!(loaded.ui.sort, "duration");
+        assert!(!loaded.ui.ascending);
+
+        // 旧配置文件缺 `ui` 字段时应回落默认值。
+        let legacy = Settings::load(&temp_path("ui-prefs-missing"));
+        assert_eq!(legacy.ui, UiPrefs::default());
     }
 }

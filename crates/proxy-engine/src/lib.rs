@@ -18,6 +18,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::types::{
     CapturedRequest, EngineEvent, InterceptDecision, LogLevel, RequestEdit, RequestId,
+    WsInterceptDecision, WsPendingSnapshot,
 };
 use http_body_util::combinators::BoxBody;
 use tokio::net::TcpListener;
@@ -73,6 +74,8 @@ pub(crate) struct ProxyContext {
     pub pool: proxy::pool::UpstreamPool,
     /// 断点控制：开关、过滤器、暂停槽位与决定通道。
     pub intercept: Arc<proxy::intercept::InterceptControl>,
+    /// WebSocket 断点控制：暂停中的消息与存活连接的重放注入通道。
+    pub ws_intercept: Arc<proxy::websocket::WsInterceptControl>,
     /// 实际绑定的地址（`--port 0` 时由系统分配），用于识别「请求打到代理自己」。
     bound_addr: OnceLock<SocketAddr>,
 }
@@ -140,6 +143,9 @@ impl ProxyEngine {
                 intercept: Arc::new(proxy::intercept::InterceptControl::new(
                     proxy::intercept::MAX_PENDING,
                 )),
+                ws_intercept: Arc::new(proxy::websocket::WsInterceptControl::new(
+                    proxy::intercept::MAX_PENDING,
+                )),
                 bound_addr: OnceLock::new(),
             }),
             shutdown: CancellationToken::new(),
@@ -195,7 +201,13 @@ impl ProxyEngine {
             for id in &ids {
                 self.ctx.emit(EngineEvent::InterceptResolved { id: *id });
             }
-            ids.len()
+            let ws_ids = self.ctx.ws_intercept.disable_and_drain();
+            for message_id in &ws_ids {
+                self.ctx.emit(EngineEvent::WebSocketInterceptResolved {
+                    message_id: *message_id,
+                });
+            }
+            ids.len() + ws_ids.len()
         };
         self.ctx.intercept.set(enabled, filters, timeout);
         released
@@ -214,6 +226,25 @@ impl ProxyEngine {
     /// 首次看到某个暂停 id 时取完整请求（只克隆 `Arc`）。
     pub fn pending_request(&self, id: RequestId) -> Option<Arc<CapturedRequest>> {
         self.ctx.intercept.request(id)
+    }
+
+    /// 轮询暂停中的 WebSocket 消息（轻量快照）。
+    pub fn pending_websocket_intercepts(&self) -> Vec<WsPendingSnapshot> {
+        self.ctx.ws_intercept.snapshots()
+    }
+
+    /// 提交一条暂停 WebSocket 消息的决定；`false` 表示它已不在 pending。
+    pub fn resolve_websocket_intercept(
+        &self,
+        message_id: RequestId,
+        decision: WsInterceptDecision,
+    ) -> bool {
+        self.ctx.ws_intercept.resolve(message_id, decision)
+    }
+
+    /// 向一条存活的 WebSocket 连接注入一条文本消息（重放）；连接不存在返回 `false`。
+    pub fn replay_websocket(&self, connection_id: RequestId, payload: Vec<u8>) -> bool {
+        proxy::websocket::replay(&self.ctx, connection_id, payload)
     }
 
     /// 绑定端口并开始服务，直到收到停止信号。

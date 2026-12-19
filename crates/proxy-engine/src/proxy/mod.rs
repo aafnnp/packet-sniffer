@@ -6,3 +6,4 @@ pub mod intercept;
 pub mod pool;
 pub mod tcp;
 pub mod upstream;
+pub mod websocket;

@@ -105,4 +105,10 @@ pub fn highlight_color(highlight: Highlight) -> Option<AdaptiveColor> {
 const fn color_tone(light: u32, dark: u32) -> AdaptiveColor {
     AdaptiveColor::rgb(light, dark)
 }
+/// 无衬线字体：用各平台自带的字体名，缺字体时退回系统无衬线。
+#[cfg(target_os = "macos")]
 pub const SANS: &str = "Helvetica Neue";
+#[cfg(target_os = "windows")]
+pub const SANS: &str = "Segoe UI";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const SANS: &str = "sans-serif";

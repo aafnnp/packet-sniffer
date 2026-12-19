@@ -18,12 +18,19 @@ pub struct Ctx {
     pub model: &'static RefCell<Model>,
     pub revision: Signal<u64>,
     pub filter_ref: ElementRef,
+    pub list_ref: ElementRef,
 }
 
 impl Ctx {
     pub fn act(&self, action: impl FnOnce(&mut Model)) {
         action(&mut self.model.borrow_mut());
         self.touch();
+    }
+
+    pub fn act_return<T>(&self, action: impl FnOnce(&mut Model) -> T) -> T {
+        let out = action(&mut self.model.borrow_mut());
+        self.touch();
+        out
     }
 
     pub fn read<T>(&self, read: impl FnOnce(&Model) -> T) -> T {

@@ -38,7 +38,6 @@ pub struct App {
     pub ca_cert_path: Option<PathBuf>,
     pub logs: Vec<String>,
     pub last_error: Option<String>,
-    pub last_exchange: Option<CapturedExchange>,
     /// 完整记录，供详情面板按需读取；与请求列表同容量、同顺序。
     exchanges: IndexMap<RequestId, CapturedExchange>,
 }
@@ -54,7 +53,6 @@ impl App {
             ca_cert_path: None,
             logs: Vec::new(),
             last_error: None,
-            last_exchange: None,
             exchanges: IndexMap::new(),
         }
     }
@@ -68,13 +66,6 @@ impl App {
     pub fn remove(&mut self, id: RequestId) -> bool {
         let removed = self.requests.remove(id);
         self.exchanges.shift_remove(&id);
-        if self
-            .last_exchange
-            .as_ref()
-            .is_some_and(|e| e.request.id == id)
-        {
-            self.last_exchange = None;
-        }
         removed
     }
 
@@ -89,7 +80,6 @@ impl App {
     pub fn clear(&mut self) {
         self.requests.clear();
         self.exchanges.clear();
-        self.last_exchange = None;
     }
 
     /// 事件分发的唯一入口：headless 与 UI 模式都走这里。
@@ -116,15 +106,16 @@ impl App {
                         error: None,
                         duration_ms: 0,
                         completed_at: None,
+                        websocket_frames: Vec::new(),
                     },
                 );
                 self.trim_exchanges();
             }
             EngineEvent::RequestCompleted { exchange } => {
                 self.requests.upsert(exchange.summary());
-                self.exchanges.insert(exchange.request.id, exchange.clone());
+                let id = exchange.request.id;
+                self.exchanges.insert(id, exchange);
                 self.trim_exchanges();
-                self.last_exchange = Some(exchange);
             }
             EngineEvent::Log { level, message } => {
                 if level == LogLevel::Error {
@@ -134,7 +125,11 @@ impl App {
                 self.log(level, message);
             }
             // 暂停态由 UI 轮询 pending_intercepts 呈现，这里不重复处理。
-            EngineEvent::InterceptPaused { .. } | EngineEvent::InterceptResolved { .. } => {}
+            EngineEvent::InterceptPaused { .. }
+            | EngineEvent::InterceptResolved { .. }
+            | EngineEvent::WebSocketFrame { .. }
+            | EngineEvent::WebSocketInterceptPaused { .. }
+            | EngineEvent::WebSocketInterceptResolved { .. } => {}
         }
     }
 
@@ -209,15 +204,17 @@ mod tests {
     }
 
     #[test]
-    fn request_events_fill_list_and_last_exchange() {
+    fn request_events_fill_list_and_exchange() {
         let mut app = App::new(Settings::default());
         let request = request();
+        let id = request.id;
 
         app.handle_event(EngineEvent::RequestStarted {
             request: request.clone(),
         });
         assert_eq!(app.requests.len(), 1);
-        assert!(app.last_exchange.is_none());
+        assert!(app.exchange(id).is_some());
+        assert!(app.exchange(id).unwrap().response.is_none());
 
         let exchange = CapturedExchange {
             request,
@@ -225,12 +222,11 @@ mod tests {
             error: Some("boom".into()),
             duration_ms: 5,
             completed_at: Some(Utc::now()),
+            websocket_frames: Vec::new(),
         };
-        app.handle_event(EngineEvent::RequestCompleted {
-            exchange: exchange.clone(),
-        });
+        app.handle_event(EngineEvent::RequestCompleted { exchange });
         assert_eq!(app.requests.len(), 1);
-        assert_eq!(app.last_exchange.map(|e| e.duration_ms), Some(5));
+        assert_eq!(app.exchange(id).unwrap().duration_ms, 5);
         let summary = app.requests.latest().expect("列表非空");
         assert_eq!(summary.error.as_deref(), Some("boom"));
     }
@@ -273,6 +269,7 @@ mod tests {
                 error: Some("boom".into()),
                 duration_ms: 3,
                 completed_at: Some(Utc::now()),
+                websocket_frames: Vec::new(),
             },
         });
         assert_eq!(app.exchange(id).unwrap().error.as_deref(), Some("boom"));
@@ -280,7 +277,6 @@ mod tests {
         app.clear();
         assert!(app.exchange(id).is_none());
         assert!(app.requests.is_empty());
-        assert!(app.last_exchange.is_none());
     }
 
     #[test]
@@ -300,6 +296,7 @@ mod tests {
                     error: None,
                     duration_ms: 1,
                     completed_at: None,
+                    websocket_frames: Vec::new(),
                 },
             });
         }
@@ -320,6 +317,7 @@ mod tests {
                 error: None,
                 duration_ms: 1,
                 completed_at: None,
+                websocket_frames: Vec::new(),
             },
         });
         assert!(app.remove(id));
@@ -332,16 +330,18 @@ mod tests {
     fn restore_replays_completed_exchanges() {
         let mut app = App::new(Settings::default());
         let request = request();
+        let id = request.id;
         let exchange = CapturedExchange {
             request,
             response: None,
             error: None,
             duration_ms: 2,
             completed_at: Some(Utc::now()),
+            websocket_frames: Vec::new(),
         };
         app.restore([exchange]);
         assert_eq!(app.requests.len(), 1);
-        assert!(app.last_exchange.is_some());
+        assert!(app.exchange(id).is_some());
     }
 
     #[test]

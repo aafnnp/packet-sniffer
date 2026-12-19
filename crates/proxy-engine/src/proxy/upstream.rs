@@ -369,6 +369,7 @@ pub(crate) async fn replay(ctx: &ProxyContext, edit: RequestEdit) -> Result<Requ
         error: None,
         duration_ms: 0,
         completed_at: None,
+        websocket_frames: Vec::new(),
     });
     ctx.emit(EngineEvent::RequestStarted {
         request: captured_request.clone(),
@@ -438,6 +439,7 @@ pub(crate) async fn replay(ctx: &ProxyContext, edit: RequestEdit) -> Result<Requ
         error: None,
         duration_ms: clock.elapsed().as_millis() as u64,
         completed_at: Some(Utc::now()),
+        websocket_frames: Vec::new(),
     };
     ctx.store.upsert(exchange.clone());
     ctx.emit(EngineEvent::RequestCompleted { exchange });
@@ -451,6 +453,7 @@ fn replay_failure(ctx: &ProxyContext, request: CapturedRequest, clock: Instant, 
         error: Some(error),
         duration_ms: clock.elapsed().as_millis() as u64,
         completed_at: Some(Utc::now()),
+        websocket_frames: Vec::new(),
     };
     ctx.store.upsert(exchange.clone());
     ctx.emit(EngineEvent::RequestCompleted { exchange });

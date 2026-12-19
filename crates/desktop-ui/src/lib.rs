@@ -26,6 +26,7 @@ use crate::ui::rules::rules_page;
 use crate::ui::settings::settings_page;
 use crate::ui::table::request_table;
 use crate::ui::widgets::Ctx;
+use crate::ui::ws_frame::ws_frame_page;
 
 #[component]
 pub fn App() -> impl IntoElement {
@@ -34,6 +35,7 @@ pub fn App() -> impl IntoElement {
     let model: &'static RefCell<Model> = Box::leak(Box::new(RefCell::new(Model::new(settings))));
     let revision = signal_with(0_u64, SignalEquals::Never);
     let filter_ref = element_ref();
+    let list_ref = element_ref();
 
     model.borrow_mut().start();
 
@@ -49,6 +51,7 @@ pub fn App() -> impl IntoElement {
         model,
         revision,
         filter_ref,
+        list_ref,
     };
 
     let key_filter = ctx;
@@ -63,6 +66,22 @@ pub fn App() -> impl IntoElement {
     on_key("mod+enter", move |_| key_send.act(|m| m.send_editor()));
     let key_close = ctx;
     on_key("escape", move |_| key_close.act(|m| m.close_editor()));
+    let key_up = ctx;
+    on_key("up", move |_| {
+        if let Some(index) = key_up.act_return(|m| m.select_relative(-1)) {
+            key_up
+                .list_ref
+                .scroll_to_index(index as u32, Percentage(0.5), px(0.0), true);
+        }
+    });
+    let key_down = ctx;
+    on_key("down", move |_| {
+        if let Some(index) = key_down.act_return(|m| m.select_relative(1)) {
+            key_down
+                .list_ref
+                .scroll_to_index(index as u32, Percentage(0.5), px(0.0), true);
+        }
+    });
 
     view()
         .flex_1()
@@ -88,7 +107,13 @@ pub fn App() -> impl IntoElement {
                         move || ctx.read(|m| m.view == View::Rules),
                         move || rules_page(ctx),
                     )
-                    .otherwise(move || traffic(ctx))
+                    .otherwise(move || {
+                        when(
+                            move || ctx.read(|m| m.view == View::WsFrame),
+                            move || ws_frame_page(ctx),
+                        )
+                        .otherwise(move || traffic(ctx))
+                    })
                 })
             }),
         )

@@ -31,6 +31,9 @@ pub(crate) async fn handle(
     tunnel_authority: Option<String>,
     req: Request<Incoming>,
 ) -> Response<ProxyBody> {
+    if crate::proxy::websocket::is_upgrade_request(&req) {
+        return crate::proxy::websocket::handle_upgrade(ctx, scheme, tunnel_authority, req).await;
+    }
     match forward(ctx, scheme, tunnel_authority, req).await {
         Ok(response) => response,
         Err(err) => {
@@ -114,7 +117,7 @@ async fn forward(
     let mut stream = Some(body);
 
     if ctx.intercept.matches(&captured_request) {
-        match intercept_skip_reason(&parts.headers, parts.version, ctx.config.max_body_bytes) {
+        match intercept_skip_reason(&parts.headers, ctx.config.max_body_bytes) {
             Some(reason) => ctx.log(
                 LogLevel::Info,
                 format!(
@@ -131,22 +134,31 @@ async fn forward(
                     ),
                 ),
                 Some(mut guard) => {
-                    let pre =
-                        match pre_read_body(&ctx, stream.as_mut().expect("原始请求体尚未发送"))
-                            .await
-                        {
-                            Ok(pre) => pre,
-                            Err(err) => {
-                                record_failure(
-                                    &ctx,
-                                    captured_request.clone(),
-                                    &request_recorder,
-                                    clock,
-                                    format!("断点预读请求体失败：{err}"),
-                                );
-                                return Err(EngineError::Other(format!("读取请求体失败：{err}")));
-                            }
-                        };
+                    let Some(body) = stream.as_mut() else {
+                        record_failure(
+                            &ctx,
+                            captured_request,
+                            &request_recorder,
+                            clock,
+                            "内部错误：请求体已在上游转发前被消费".to_string(),
+                        );
+                        return Err(EngineError::Other(
+                            "内部错误：请求体已在上游转发前被消费".to_string(),
+                        ));
+                    };
+                    let pre = match pre_read_body(&ctx, body).await {
+                        Ok(pre) => pre,
+                        Err(err) => {
+                            record_failure(
+                                &ctx,
+                                captured_request,
+                                &request_recorder,
+                                clock,
+                                format!("断点预读请求体失败：{err}"),
+                            );
+                            return Err(EngineError::Other(format!("读取请求体失败：{err}")));
+                        }
+                    };
 
                     match pre {
                         PreRead::Interrupted { prefix, reason } => {
@@ -160,12 +172,22 @@ async fn forward(
                                 ),
                             );
                             request_recorder.record(&prefix);
-                            let rest: ProxyBody = RecordingBody::new(
-                                stream.take().expect("原始请求体尚未发送"),
-                                request_recorder.clone(),
-                            )
-                            .map_err(|err| -> BoxError { Box::new(err) })
-                            .boxed();
+                            let Some(stream) = stream.take() else {
+                                record_failure(
+                                    &ctx,
+                                    captured_request,
+                                    &request_recorder,
+                                    clock,
+                                    "内部错误：请求体已在上游转发前被消费".to_string(),
+                                );
+                                return Err(EngineError::Other(
+                                    "内部错误：请求体已在上游转发前被消费".to_string(),
+                                ));
+                            };
+                            let rest: ProxyBody =
+                                RecordingBody::new(stream, request_recorder.clone())
+                                    .map_err(|err| -> BoxError { Box::new(err) })
+                                    .boxed();
                             send_body = Some(PrefixedBody::new(prefix, rest).boxed());
                             // 字节与 content-length 都没变，保留原始长度标记。
                             body_mode = upstream::BodyMode::LiveStream;
@@ -225,7 +247,7 @@ async fn forward(
                                 Some(InterceptDecision::Continue(edit)) => {
                                     match prepare_continue(
                                         &matched,
-                                        captured_request.clone(),
+                                        &mut captured_request,
                                         edit,
                                         &request_recorder,
                                     ) {
@@ -235,14 +257,12 @@ async fn forward(
                                             send_headers = prepared.headers;
                                             send_body = Some(prepared.body);
                                             body_mode = upstream::BodyMode::Edited;
-                                            captured_request = prepared.captured;
                                         }
                                         Err(message) => {
-                                            let mut failed = captured_request.clone();
-                                            failed.origin = Origin::Intercept;
+                                            captured_request.origin = Origin::Intercept;
                                             record_failure(
                                                 &ctx,
-                                                failed,
+                                                captured_request,
                                                 &request_recorder,
                                                 clock,
                                                 message.clone(),
@@ -327,16 +347,23 @@ async fn forward(
         }
     }
 
+    let body = match send_body {
+        Some(body) => body,
+        None => {
+            let stream = stream.take().ok_or_else(|| {
+                EngineError::Other("内部错误：请求体已在上游转发前被消费".to_string())
+            })?;
+            RecordingBody::new(stream, request_recorder.clone())
+                .map_err(|err| -> BoxError { Box::new(err) })
+                .boxed()
+        }
+    };
+
     let spec = upstream::UpstreamRequestSpec {
         method: send_method,
         url: send_url,
         headers: send_headers,
-        body: send_body.unwrap_or_else(|| {
-            let body = stream.take().expect("原始请求体尚未发送");
-            RecordingBody::new(body, request_recorder.clone())
-                .map_err(|err| -> BoxError { Box::new(err) })
-                .boxed()
-        }),
+        body,
         body_mode,
     };
 
@@ -417,6 +444,7 @@ async fn forward(
             error: None,
             duration_ms,
             completed_at: Some(Utc::now()),
+            websocket_frames: Vec::new(),
         };
         capture_ctx.store.upsert(exchange.clone());
         capture_ctx.emit(EngineEvent::RequestCompleted { exchange });
@@ -444,20 +472,16 @@ fn record_failure(
         error: Some(error),
         duration_ms: clock.elapsed().as_millis() as u64,
         completed_at: Some(Utc::now()),
+        websocket_frames: Vec::new(),
     };
     ctx.store.upsert(exchange.clone());
     ctx.emit(EngineEvent::RequestCompleted { exchange });
 }
 
-/// 只有已知大小、且不超过抓取上限的请求体才能完整预读后暂停。
-fn intercept_skip_reason(
-    headers: &http::HeaderMap,
-    version: Version,
-    max_body_bytes: usize,
-) -> Option<&'static str> {
-    if headers.contains_key(TRANSFER_ENCODING) {
-        return Some("请求体使用分块编码，大小未知");
-    }
+/// 只有「确定超过抓取上限」的请求体才直接跳过断点（content-length 可解析且大于上限）。
+/// 其余情况——分块编码、HTTP/2 无 content-length、无法解析的长度——都交给 `pre_read_body`
+/// 读到上限再决定：未超限进断点改包，超出则放行并继续流式转发。
+fn intercept_skip_reason(headers: &http::HeaderMap, max_body_bytes: usize) -> Option<&'static str> {
     match headers.get(CONTENT_LENGTH) {
         Some(value) => match value
             .to_str()
@@ -465,10 +489,8 @@ fn intercept_skip_reason(
             .and_then(|v| v.trim().parse::<u64>().ok())
         {
             Some(length) if length > max_body_bytes as u64 => Some("请求体超过抓取上限"),
-            Some(_) => None,
-            None => Some("content-length 无法解析"),
+            _ => None,
         },
-        None if version == Version::HTTP_2 => Some("HTTP/2 请求体大小未知"),
         None => None,
     }
 }
@@ -526,13 +548,13 @@ struct PreparedContinue {
     url: String,
     headers: http::HeaderMap,
     body: ProxyBody,
-    captured: CapturedRequest,
 }
 
 /// 校验并落地用户的编辑：先录制编辑后的 body，失败路径也能留下真实请求。
+/// `captured` 就地改写，调用方无需再 clone 一份原始请求。
 fn prepare_continue(
     matched: &[&rules::Rule],
-    mut captured: CapturedRequest,
+    captured: &mut CapturedRequest,
     edit: RequestEdit,
     request_recorder: &BodyRecorder,
 ) -> std::result::Result<PreparedContinue, String> {
@@ -596,7 +618,6 @@ fn prepare_continue(
         body: Full::new(Bytes::from(edit.body))
             .map_err(infallible_to_box)
             .boxed(),
-        captured,
     })
 }
 
@@ -652,6 +673,7 @@ fn synthetic_response(
         error: None,
         duration_ms: clock.elapsed().as_millis() as u64,
         completed_at: Some(Utc::now()),
+        websocket_frames: Vec::new(),
     };
     ctx.store.upsert(exchange.clone());
     ctx.emit(EngineEvent::RequestCompleted { exchange });
@@ -742,7 +764,7 @@ fn short_circuit(
 }
 
 /// 判断转发目标是否就是代理自身的监听地址。
-fn is_self_target(target: &RequestTarget, listen_addr: SocketAddr) -> bool {
+pub(crate) fn is_self_target(target: &RequestTarget, listen_addr: SocketAddr) -> bool {
     if target.port != listen_addr.port() {
         return false;
     }
@@ -818,40 +840,42 @@ mod tests {
         assert!(is_self_target(&target("::1", 8899), listen));
     }
 
-    // Value: protects=only known-size uploads pause, so chunked/oversized requests stream through; fails_when=skip returns None for chunked, over-limit, unparseable CL or h2 without CL; why_new=existing tests only cover self-target resolution; seam=none; no_claim=does not verify the forwarding path itself.
+    // 只跳过「确定超限」的请求体；分块/未知大小交给 pre_read_body 按上限决定。
     #[test]
-    fn intercept_skips_unknown_or_oversized_bodies() {
+    fn intercept_skips_only_definite_oversize() {
         let limit = 1024;
-
-        let mut chunked = http::HeaderMap::new();
-        chunked.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-        assert!(intercept_skip_reason(&chunked, Version::HTTP_11, limit).is_some());
 
         let mut too_big = http::HeaderMap::new();
         too_big.insert(CONTENT_LENGTH, HeaderValue::from_static("1025"));
         assert!(
-            intercept_skip_reason(&too_big, Version::HTTP_11, limit).is_some(),
-            "超过抓取上限的 body 无法完整预读"
+            intercept_skip_reason(&too_big, limit).is_some(),
+            "确定超过抓取上限的 body 应跳过"
+        );
+
+        let mut chunked = http::HeaderMap::new();
+        chunked.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert!(
+            intercept_skip_reason(&chunked, limit).is_none(),
+            "分块编码大小未知，交给预读按上限决定"
         );
 
         let mut unparseable = http::HeaderMap::new();
         unparseable.insert(CONTENT_LENGTH, HeaderValue::from_static("not-a-number"));
-        assert!(intercept_skip_reason(&unparseable, Version::HTTP_11, limit).is_some());
-
         assert!(
-            intercept_skip_reason(&http::HeaderMap::new(), Version::HTTP_2, limit).is_some(),
-            "h2 无 content-length 时大小未知"
+            intercept_skip_reason(&unparseable, limit).is_none(),
+            "无法解析的长度按未知大小处理"
         );
 
         let mut at_limit = http::HeaderMap::new();
         at_limit.insert(CONTENT_LENGTH, HeaderValue::from_static("1024"));
         assert!(
-            intercept_skip_reason(&at_limit, Version::HTTP_11, limit).is_none(),
+            intercept_skip_reason(&at_limit, limit).is_none(),
             "恰好等于上限仍可暂停"
         );
+
         assert!(
-            intercept_skip_reason(&http::HeaderMap::new(), Version::HTTP_11, limit).is_none(),
-            "h1 无 body 可暂停"
+            intercept_skip_reason(&http::HeaderMap::new(), limit).is_none(),
+            "无 body 或大小未知交给预读决定"
         );
     }
 
