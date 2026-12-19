@@ -64,8 +64,7 @@ fn header_bar(ctx: Ctx) -> impl IntoElement {
             when(
                 move || ctx.read(|m| m.ws_frame_position().is_some_and(|(_, total)| total > 1)),
                 move || {
-                    subtle_button("下一条", move || ctx.act(|m| m.next_pending_ws()))
-                        .into_element()
+                    subtle_button("下一条", move || ctx.act(|m| m.next_pending_ws())).into_element()
                 },
             )
             .otherwise(view),
@@ -148,30 +147,22 @@ fn meta_row(ctx: Ctx) -> impl IntoElement {
 fn payload_editor(ctx: Ctx) -> impl IntoElement {
     let value_ctx = ctx;
     let change_ctx = ctx;
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .w_full()
-        .child(
-            editor()
-                .line_numbers(true)
-                .folding(false)
-                .tab_size(2u32)
-                .font_size(px(11.0))
-                .line_height(px(15.0))
-                .read_only(move || {
-                    ctx.read(|m| m.ws_frame_stale() || !m.ws_frame_editable())
-                })
-                .accessibility_label("WebSocket 帧负载")
-                .value(move || {
-                    SharedString::from(value_ctx.read(|m| m.ws_payload_draft().to_string()))
-                })
-                .on_change(move |text: &SharedString| {
-                    let text = text.to_string();
-                    change_ctx.act(|m| m.set_ws_payload(text));
-                })
-                .size_full(),
-        )
+    view().flex_1().min_h(px(0.0)).w_full().child(
+        editor()
+            .line_numbers(true)
+            .folding(false)
+            .tab_size(2u32)
+            .font_size(px(11.0))
+            .line_height(px(15.0))
+            .read_only(move || ctx.read(|m| m.ws_frame_stale() || !m.ws_frame_editable()))
+            .accessibility_label("WebSocket 帧负载")
+            .value(move || SharedString::from(value_ctx.read(|m| m.ws_payload_draft().to_string())))
+            .on_change(move |text: &SharedString| {
+                let text = text.to_string();
+                change_ctx.act(|m| m.set_ws_payload(text));
+            })
+            .size_full(),
+    )
 }
 
 /// 向当前连接注入一条文本帧：暂停期间连接仍存活，可直接重放。
@@ -234,27 +225,58 @@ fn footer(ctx: Ctx) -> impl IntoElement {
             .child(subtle_button("关闭", close));
     }
 
-    let forward = { let c = ctx; move || c.act(|m| {
-        if let Some(id) = m.current_ws_message_id() {
-            m.resolve_ws(id, WsInterceptDecision::Forward);
+    let forward = {
+        let c = ctx;
+        move || {
+            c.act(|m| {
+                if let Some(id) = m.current_ws_message_id() {
+                    m.resolve_ws(id, WsInterceptDecision::Forward);
+                }
+            })
         }
-    }) };
-    let edit = { let c = ctx; move || c.act(|m| {
-        if let Some(id) = m.current_ws_message_id() {
-            let payload = m.ws_payload_draft().to_string();
-            m.resolve_ws(id, WsInterceptDecision::Edit { payload: payload.into_bytes() });
+    };
+    let edit = {
+        let c = ctx;
+        move || {
+            c.act(|m| {
+                if let Some(id) = m.current_ws_message_id() {
+                    let payload = m.ws_payload_draft().to_string();
+                    m.resolve_ws(
+                        id,
+                        WsInterceptDecision::Edit {
+                            payload: payload.into_bytes(),
+                        },
+                    );
+                }
+            })
         }
-    }) };
-    let drop = { let c = ctx; move || c.act(|m| {
-        if let Some(id) = m.current_ws_message_id() {
-            m.resolve_ws(id, WsInterceptDecision::Drop);
+    };
+    let drop = {
+        let c = ctx;
+        move || {
+            c.act(|m| {
+                if let Some(id) = m.current_ws_message_id() {
+                    m.resolve_ws(id, WsInterceptDecision::Drop);
+                }
+            })
         }
-    }) };
-    let close_conn = { let c = ctx; move || c.act(|m| {
-        if let Some(id) = m.current_ws_message_id() {
-            m.resolve_ws(id, WsInterceptDecision::Close { code: 1000, reason: String::new() });
+    };
+    let close_conn = {
+        let c = ctx;
+        move || {
+            c.act(|m| {
+                if let Some(id) = m.current_ws_message_id() {
+                    m.resolve_ws(
+                        id,
+                        WsInterceptDecision::Close {
+                            code: 1000,
+                            reason: String::new(),
+                        },
+                    );
+                }
+            })
         }
-    }) };
+    };
 
     view()
         .w_full()

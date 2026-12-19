@@ -2398,7 +2398,10 @@ async fn websocket_intercept_pauses_and_resolves_edited_frame() {
     );
 
     // 客户端发一条掩码文本帧，断点应暂停并等待决定。
-    stream.write_all(&frame_bytes(0x1, true, true, b"ping")).await.unwrap();
+    stream
+        .write_all(&frame_bytes(0x1, true, true, b"ping"))
+        .await
+        .unwrap();
 
     let deadline = Instant::now() + IO_TIMEOUT;
     let snapshot = loop {

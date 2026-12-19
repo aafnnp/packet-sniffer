@@ -128,7 +128,13 @@ pub fn toolbar(ctx: Ctx) -> impl IntoElement {
 fn app_menu(ctx: Ctx) -> impl IntoElement {
     let settings = { move || ctx.act(|m| m.set_view(View::Settings)) };
     let rules = { move || ctx.act(|m| m.set_view(View::Rules)) };
-    let clear_replays = { move || ctx.act(|m| { let _ = m.remove_replay_records(); }) };
+    let clear_replays = {
+        move || {
+            ctx.act(|m| {
+                let _ = m.remove_replay_records();
+            })
+        }
+    };
     let shortcut = if cfg!(target_os = "macos") {
         "⌘,"
     } else {

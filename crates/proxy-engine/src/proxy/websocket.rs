@@ -162,10 +162,8 @@ impl WsInterceptControl {
                         message_id: *message_id,
                         connection_id: entry.connection_id,
                         frame: entry.frame.clone(),
-                        remaining_ms: entry
-                            .deadline
-                            .saturating_duration_since(now)
-                            .as_millis() as u64,
+                        remaining_ms: entry.deadline.saturating_duration_since(now).as_millis()
+                            as u64,
                     })
                     .collect()
             })

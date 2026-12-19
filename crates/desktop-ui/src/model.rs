@@ -1673,8 +1673,8 @@ impl Model {
         self.ws_message_id = Some(message_id);
         // 只有文本帧（opcode=1）且负载是合法 UTF-8 才允许改包，
         // 二进制 / 分片帧只能查看并原样放行，避免 lossy 文本往返损坏负载。
-        self.ws_frame_editable = snapshot.frame.opcode == 0x1
-            && std::str::from_utf8(&snapshot.frame.payload).is_ok();
+        self.ws_frame_editable =
+            snapshot.frame.opcode == 0x1 && std::str::from_utf8(&snapshot.frame.payload).is_ok();
         self.ws_payload_draft = String::from_utf8_lossy(&snapshot.frame.payload).into_owned();
         self.status.error = None;
         self.view = View::WsFrame;
